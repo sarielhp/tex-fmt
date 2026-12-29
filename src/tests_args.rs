@@ -204,3 +204,54 @@ fn delim_options_validation() {
             .any(|l| l.message.contains("both \"(\" and \"[\"")));
     }
 }
+
+#[test]
+fn auctex_style_options() {
+    let toml = "\
+        indent-items = false\n\
+        brace-indent = 3\n\
+        dedent-leading-delims-only = true\n\
+        env-indents = { array = 2, cases = 2 }\n\
+        wrap-inline-math = false\n\
+        no-wrap-envs = [\"resulttable\"]\n";
+    let args = merged(&["a.tex"], toml);
+    assert!(!args.indent_items);
+    assert_eq!(args.brace_indent, Some(3));
+    assert!(args.dedent_leading_delims_only);
+    assert_eq!(args.env_indents.get("array"), Some(&2));
+    assert_eq!(args.env_indents.get("cases"), Some(&2));
+    assert!(!args.wrap_inline_math);
+    assert_eq!(args.no_wrap_envs, vec!["resulttable"]);
+
+    // Defaults preserve upstream behaviour
+    let defaults = merged(&["a.tex"], "");
+    assert!(defaults.indent_items);
+    assert_eq!(defaults.brace_indent, None);
+    assert!(!defaults.dedent_leading_delims_only);
+    assert!(defaults.env_indents.is_empty());
+    assert!(defaults.wrap_inline_math);
+    assert_eq!(defaults.no_wrap_envs, [] as [String; 0]);
+
+    // --args displays the configured values
+    colored::control::set_override(false);
+    let output = args.to_string();
+    assert!(
+        output.contains("indent-items:            false"),
+        "{output}"
+    );
+    assert!(output.contains("brace-indent:            3"), "{output}");
+    assert!(
+        output.contains("dedent-leading-delims-only: true"),
+        "{output}"
+    );
+    assert!(output.contains("array=2"), "{output}");
+    assert!(output.contains("cases=2"), "{output}");
+    assert!(
+        output.contains("wrap-inline-math:        false"),
+        "{output}"
+    );
+    assert!(
+        output.contains("no-wrap-envs:            resulttable"),
+        "{output}"
+    );
+}

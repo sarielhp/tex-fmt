@@ -145,6 +145,7 @@ fn format_text(
 
     let indent_envs =
         IndentEnvironments::new(&args.lists, &args.no_indent_envs);
+    let no_wrap_envs = EnvironmentMatcher::new(&args.no_wrap_envs);
 
     while let Some(pending) = queue.pop().or_else(|| old_lines.next()) {
         let text = pending.text();
@@ -162,6 +163,7 @@ fn format_text(
 
         let mut temp_state = state.clone();
         temp_state.linum_old = pending.linum_old;
+        let in_no_wrap = state.no_wrap_depth > 0;
 
         let ignored = set_ignore_and_report(
             line.masked(),
@@ -172,6 +174,17 @@ fn format_text(
             &verbatim_envs,
             &aligned_envs,
         );
+        if !ignored && !args.no_wrap_envs.is_empty() {
+            if pattern.contains_env_begin
+                && no_wrap_envs.begins_on(line.masked())
+            {
+                temp_state.no_wrap_depth += 1;
+            }
+            if pattern.contains_env_end && no_wrap_envs.ends_on(line.masked()) {
+                temp_state.no_wrap_depth =
+                    temp_state.no_wrap_depth.saturating_sub(1);
+            }
+        }
         let output = if ignored || line.incomplete {
             OutputLine::unchanged(text)
         } else if pending.protected.is_some() {
@@ -220,14 +233,14 @@ fn format_text(
                 &indent_envs,
             );
 
-            let indent_length = usize::try_from(indent.visual)
-                .expect("Visual indent is non-negative.")
-                * usize::from(args.tabsize);
+            let indent_length = indent.chars;
 
             // Wrap the line before applying the indent, and loop back
             // if the line needed wrapping.
             let trimmed = line.text.trim_start();
-            if needs_wrap(trimmed, indent_length, args, &temp_state) {
+            if !in_no_wrap
+                && needs_wrap(trimmed, indent_length, args, &temp_state)
+            {
                 let trim_start = line.text.len() - trimmed.len();
                 if let Some((offset, prefix)) = wrap_line(
                     &line,
@@ -494,6 +507,10 @@ pub struct State {
     pub other_depth: i16,
     /// Environments begun but not yet ended, for delimiter counting
     pub envs: Vec<EnvMark>,
+    /// Actual indentation width in spaces (before negative clamping)
+    pub actual_spaces: i16,
+    /// Nesting depth inside `no-wrap-envs` environments
+    pub no_wrap_depth: usize,
     /// Open sectioning commands
     pub sections: Sections,
 }
@@ -515,6 +532,8 @@ impl State {
             bracket_depth: 0,
             other_depth: 0,
             envs: Vec::new(),
+            actual_spaces: 0,
+            no_wrap_depth: 0,
             sections: Sections::new(),
         }
     }

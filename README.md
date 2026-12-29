@@ -42,6 +42,20 @@ What still differs from upstream v0.6.0 is listed below.
 - **`\end{name}` resets the indentation** to that of the matching
   `\begin{name}`, so a delimiter left open inside an environment cannot
   shift lines after it.
+- **Display math `\[` and `\]` always indent/dedent**, even when
+  `indent-delims = ["{"]`.
+- New option **`indent-items`** (default `true`) controls whether list
+  environments double-indent and dedent `\item`; setting `false` indents
+  lists by a single level like other environments.
+- New option **`brace-indent`** sets the space width per open `{`
+  delimiter when `tabchar = "space"` (defaults to `tabsize`, e.g. `3` for
+  AUCTeX-style continuation indent).
+- New option **`dedent-leading-delims-only`** (default `false`) dedents
+  closing delimiters only when they appear before other non-whitespace
+  text on the line, so mid-line or trailing `}` keep the continuation
+  indent.
+- New option **`env-indents`** maps environment names to custom space
+  indentation widths (e.g. `{ array = 2, cases = 2 }`).
 - New option **`indent-delims`** chooses which delimiters indent at all;
   `indent-delims = ["{"]` makes parentheses, brackets and escaped braces
   not indent, which suits math, where half-open intervals such as `$(0,1]$`
@@ -89,6 +103,10 @@ configuration formats as before apart from the fixes above.
 - **Wrapping between `wrapmin` and `wraplen`**: when indentation reaches
   or passes `wrapmin` but stays below `wraplen`, lines still wrap within
   `wraplen` instead of being left unwrapped.
+- New option **`wrap-inline-math`** (default `true`) controls whether
+  wrapping may break lines inside inline `$...$` spans.
+- New option **`no-wrap-envs`** lists environments whose body lines are
+  never wrapped (header lines such as `\begin{env}{...}` may still wrap).
 
 ### Robustness
 
@@ -509,4 +527,10 @@ The first example in each row is the default value.
 | `soft-delims`    | arr[str] | `[]`, `["(", "["]`   | Delimiters which are forgotten at a blank line; `\{` follows `(` |
 | `command-blocks` | arr[arr[str]] | `[]`, `[["If", "Else", "EndIf"]]` | Commands indenting their contents: opening, middle, closing (e.g. `algorithmic`) |
 | `split-after-begin` | bool | `false` | Put the text after `\begin{env}` and its arguments on a new line |
+| `indent-items`   | bool     | `true`                 | Double-indent list environments and dedent `\item` lines |
+| `brace-indent`   | int      | `tabsize`, `3`         | Space width per open `{` delimiter (when `tabchar = "space"`) |
+| `dedent-leading-delims-only` | bool | `false`      | Dedent closing delimiters only when they lead the line |
+| `env-indents`    | table    | `{}`, `{ array = 2 }`  | Per-environment indentation widths in spaces |
+| `wrap-inline-math` | bool   | `true`                 | Allow line wrapping inside inline `$...$` spans |
+| `no-wrap-envs`   | arr[str] | `[]`, `["resulttable"]` | Environments whose body lines are not wrapped |
 | `verbosity`      | str      | `"warn"`, `"error"`    | Verbosity level for terminal logging |

@@ -1,0 +1,10 @@
+tabsize = 4
+brace-indent = 3
+indent-delims = ["{"]
+indent-items = false
+dedent-leading-delims-only = true
+env-indents = { array = 2, cases = 2 }
+wraplen = 74
+wrapmin = 74
+wrap-inline-math = false
+no-wrap-envs = ["resulttable"]

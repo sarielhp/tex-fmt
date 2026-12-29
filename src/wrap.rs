@@ -6,6 +6,7 @@ use crate::format::{Pattern, State};
 use crate::logging::Log;
 use log::Level;
 use log::LevelFilter;
+use std::ops::Range;
 use std::path::Path;
 use unicode_width::UnicodeWidthChar;
 
@@ -46,6 +47,41 @@ pub fn needs_wrap(
         && !state.table.visual
 }
 
+/// Byte spans of inline `$...$` math inside the code portion of a line,
+/// skipping literals, escaped `\$`, and `$$`.
+fn inline_math_spans(line: &Line<'_>) -> Vec<Range<usize>> {
+    let bytes = &line.text.as_bytes()[..line.code_len()];
+    let mut literals = line.literals.iter().peekable();
+    let mut spans = Vec::new();
+    let mut open = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        while literals.peek().is_some_and(|span| span.end <= i) {
+            literals.next();
+        }
+        if let Some(span) = literals.peek() {
+            if span.contains(&i) {
+                i = span.end;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'$' if bytes.get(i + 1) == Some(&b'$') => i += 2,
+            b'$' => {
+                if let Some(start) = open.take() {
+                    spans.push(start..i + 1);
+                } else {
+                    open = Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
 /// Find the byte offset where the continuation should start.
 fn find_wrap_point(
     line: &Line<'_>,
@@ -67,9 +103,18 @@ fn find_wrap_point(
     } else {
         return None;
     };
+    let math_spans = if args.wrap_inline_math {
+        Vec::new()
+    } else {
+        inline_math_spans(line)
+    };
     let text = &line.text[trim_start..];
 
-    if line.literals.is_empty() && args.wrap_chars == [' '] && text.is_ascii() {
+    if line.literals.is_empty()
+        && math_spans.is_empty()
+        && args.wrap_chars == [' ']
+        && text.is_ascii()
+    {
         // Leading comment markers and spaces are too short to wrap on their own.
         let content = text.find(|c| c != ' ' && c != '%')?;
         let limit = text.len() - 1;
@@ -89,6 +134,7 @@ fn find_wrap_point(
     }
 
     let mut literals = line.literals.iter().peekable();
+    let mut math = math_spans.iter().peekable();
     let mut after_non_percent =
         literals.peek().is_some_and(|span| span.start == trim_start);
     let mut wrap_point = None;
@@ -105,12 +151,16 @@ fn find_wrap_point(
         while literals.peek().is_some_and(|span| span.end <= source_byte) {
             literals.next();
         }
+        while math.peek().is_some_and(|span| span.end <= source_byte) {
+            math.next();
+        }
         let can_wrap = args.wrap_chars.contains(&c)
             && prev_c != Some('\\')
             && split_at < text.len()
             && literals
                 .peek()
-                .is_none_or(|span| !span.contains(&source_byte));
+                .is_none_or(|span| !span.contains(&source_byte))
+            && math.peek().is_none_or(|span| !span.contains(&source_byte));
         if can_wrap {
             if after_non_percent {
                 wrap_point = Some(split_at);

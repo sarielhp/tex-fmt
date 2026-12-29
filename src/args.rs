@@ -10,6 +10,7 @@ use colored::Colorize;
 use log::Level;
 use log::LevelFilter;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -83,6 +84,20 @@ pub struct Args {
     pub indent_sections: bool,
     /// Put the text after `\begin{env}` and its arguments on a new line
     pub split_after_begin: bool,
+    /// Double-indent list environments and dedent `\item` lines
+    pub indent_items: bool,
+    /// Space width per open `{` delimiter (defaults to `tabsize`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brace_indent: Option<u8>,
+    /// Dedent closing delimiters only when they lead the line
+    pub dedent_leading_delims_only: bool,
+    /// Per-environment indentation widths in spaces
+    #[serde(serialize_with = "serialize_env_indents")]
+    pub env_indents: BTreeMap<String, u8>,
+    /// Allow line wrapping inside inline `$...$` math spans
+    pub wrap_inline_math: bool,
+    /// Environments whose body lines are not wrapped
+    pub no_wrap_envs: Vec<String>,
     /// List of files to be formatted
     pub files: Vec<PathBuf>,
     /// Recursive search for files
@@ -122,6 +137,18 @@ fn serialize_command_blocks<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let lines: Vec<String> = blocks.iter().map(|b| b.join(" ")).collect();
     lines.serialize(serializer)
+}
+
+/// Display per-environment indent widths as `env=width` entries in `--args`
+fn serialize_env_indents<S: Serializer>(
+    env_indents: &BTreeMap<String, u8>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let entries: Vec<String> = env_indents
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    entries.serialize(serializer)
 }
 
 /// Arguments using Options to track CLI/config file/default values
@@ -345,6 +372,19 @@ pub struct OptionArgs {
     pub indent_sections: Option<bool>,
     #[arg(skip)]
     pub split_after_begin: Option<bool>,
+    #[arg(skip)]
+    pub indent_items: Option<bool>,
+    #[arg(skip)]
+    pub brace_indent: Option<u8>,
+    #[arg(skip)]
+    pub dedent_leading_delims_only: Option<bool>,
+    #[arg(skip)]
+    pub env_indents: Option<BTreeMap<String, u8>>,
+    #[arg(skip)]
+    pub wrap_inline_math: Option<bool>,
+    #[serde(default)]
+    #[arg(skip)]
+    pub no_wrap_envs: Vec<String>,
 }
 
 /// Read `command-blocks` from a config file: an array of blocks, each an
@@ -467,8 +507,10 @@ impl OptionArgs {
                    tabsize, tabchar, stdin, config, noconfig, indent_delims,
                    soft_delims, command_blocks, verbosity, arguments,
                    recursive, format_tables, format_math, indent_sections,
-                   split_after_begin],
-            append: [lists, verbatims, no_indent_envs, tables, math, files],
+                   split_after_begin, indent_items, brace_indent,
+                   dedent_leading_delims_only, env_indents, wrap_inline_math],
+            append: [lists, verbatims, no_indent_envs, tables, math,
+                     no_wrap_envs, files],
             replace_if_empty: [wrap_chars],
             skip: [verbose, quiet, trace, completion, man],
         );
@@ -548,6 +590,12 @@ impl OptionArgs {
             format_math: Some(false),
             indent_sections: Some(false),
             split_after_begin: Some(false),
+            indent_items: Some(true),
+            brace_indent: None,
+            dedent_leading_delims_only: Some(false),
+            env_indents: Some(BTreeMap::new()),
+            wrap_inline_math: Some(true),
+            no_wrap_envs: vec![],
             ..Self::default()
         }
     }
@@ -622,6 +670,14 @@ impl Args {
             format_math: args.format_math.unwrap(),
             indent_sections: args.indent_sections.unwrap(),
             split_after_begin: args.split_after_begin.unwrap(),
+            indent_items: args.indent_items.unwrap(),
+            brace_indent: args.brace_indent,
+            dedent_leading_delims_only: args
+                .dedent_leading_delims_only
+                .unwrap(),
+            env_indents: args.env_indents.unwrap(),
+            wrap_inline_math: args.wrap_inline_math.unwrap(),
+            no_wrap_envs: args.no_wrap_envs,
         }
     }
 
@@ -733,6 +789,7 @@ impl Args {
         self.no_indent_envs.dedup();
         self.tables.dedup();
         self.math.dedup();
+        self.no_wrap_envs.dedup();
         self.wrap_chars.dedup();
         self.files.dedup();
         exit_code

@@ -1,0 +1,48 @@
+\documentclass{article}
+\begin{document}
+
+% Display math \[ ... \] indents even with indent-delims = ["{"]
+\[
+    t = k + 1.
+\]
+
+% List items stay at single indent when indent-items = false
+\begin{itemize}
+    \item First item with enough words that it definitely wraps onto a
+    second line cleanly.
+\end{itemize}
+
+% Multi-line caption uses brace-indent = 3 and keeps trailing } at +3
+\begin{figure}[htbp]
+    \centering \includegraphics[alt={A diagram showing left and right
+       arrows across several regions.}]{fig.pdf}
+    \caption{Thirty halfplanes whose intersection stays empty after any
+       seven deletions.}
+\end{figure}
+
+% Per-environment indent widths and no-wrap-envs header wrapping
+\begin{table}[htbp]
+    \begin{resulttable}{ colspec={X[1.6,l] X[1.5,l] X[1.65,l] X[2,l]},
+           row{3,5,7}={bg=rowwash}, }
+        $H_3(k)$ & $(k+2)^2$ & $k^3/6+O(k^2)$ & \thmref{higher-dimensions}, Bai~\cite{b-otcruh-26} \\
+    \end{resulttable}
+\end{table}
+
+\begin{equation*}
+    \begin{array}{l|cc}
+      a & b & c \\
+    \end{array}
+\end{equation*}
+
+\begin{equation}
+    \begin{cases}
+      1 & x > 0, \\
+      0 & x \le 0.
+    \end{cases}
+\end{equation}
+
+% Inline math is not broken across lines when wrap-inline-math = false
+In the plane we prove $4k+2 \le H_2(k) \leq t(3+\log_2 t)$, where we
+$t = k + 1$.
+
+\end{document}
