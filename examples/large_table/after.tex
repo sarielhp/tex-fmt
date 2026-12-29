@@ -1,0 +1,149 @@
+\documentclass{article}
+\usepackage{booktabs}
+
+\begin{document}
+
+We summarize the known bounds for robust Helly, halfspace Helly, and
+robust \Caratheodory numbers across dimensions $d \ge 1$ and tolerances
+$k \ge 0$, writing $t = k + 1$.
+
+\begin{table}[htbp]
+    \centering
+    \begin{tabular}{lllll}
+        \toprule
+        Problem
+        & Dimension
+        & Lower bound
+        & Upper bound
+        & Reference
+        \\
+        \midrule
+        $H_1(k)$
+        & $d=1$
+        & $2t$
+        & $2t$
+        & Helly \& Radon~\cite{r-mfkk-21}
+        \\
+        $h_1(k)$
+        & $d=1$
+        & $2t$
+        & $2t$
+        & Nadler~\cite{n-m2fc-97}
+        \\
+        $C_1(k)$
+        & $d=1$
+        & $2t$
+        & $2t$
+        & \Barany \& Perles~\cite{bp-cnc-90}
+        \\
+        $C_2(k)$
+        & $d=2$
+        & $3t$
+        & $3t$
+        & \Barany \& Perles~\cite{bp-cnc-90}
+        \\
+        $h_2(k)$
+        & $d=2$
+        & $4k+2$
+        & $t(3+\log t)$
+        & This work (\thmref{plane})
+        \\
+        $H_2(k)$
+        & $d=2$
+        & $4k+2$
+        & $t(3+\log t)$
+        & This work (\thmref{plane})
+        \\
+        $C_3(k)$
+        & $d=3$
+        & $4t$
+        & $t(3+\log t)$
+        & \Barany \& Perles, \corref{three-dimensions}
+        \\
+        $h_3(k)$
+        & $d=3$
+        & $5t$
+        & $t(4+\log t)$
+        & This work
+        \\
+        $H_3(k)$
+        & $d=3$
+        & $(k+2)^2$
+        & $k^3/6+O(k^2)$
+        & \thmref{higher-dimensions}, Bai~\cite{b-otcruh-26}
+        \\
+        $C_4(k)$
+        & $d=4$
+        & $5t$
+        & $t^2(4+\log t)$
+        & This work (\thmref{higher-dimensions})
+        \\
+        $h_4(k)$
+        & $d=4$
+        & $6t$
+        & $O(k^3)$
+        & Tuza~\cite{t-chisp-85}
+        \\
+        $H_4(k)$
+        & $d=4$
+        & $\Omega(k^3)$
+        & $k^4/24+O(k^3)$
+        & \thmref{higher-dimensions}, Bai~\cite{b-otcruh-26}
+        \\
+        $C_5(k)$
+        & $d=5$
+        & $\Omega(k^2)$
+        & $O(k^3\log k)$
+        & \Barany \& Perles~\cite{bp-cnc-90}, this work
+        \\
+        $h_5(k)$
+        & $d=5$
+        & $7t$
+        & $O(k^4)$
+        & Tuza~\cite{t-chisp-85}
+        \\
+        $H_5(k)$
+        & $d=5$
+        & $\Omega(k^4)$
+        & $k^5/120+O(k^4)$
+        & \thmref{higher-dimensions}, Bai~\cite{b-otcruh-26}
+        \\
+        $C_d(k)$
+        & $d\ge 4$
+        & $\Omega_d(k^{\lfloor(d-1)/2\rfloor})$
+        & $O_d(k^{d-2}\log k)$
+        & \Barany \& Perles~\cite{bp-cnc-90}, \thmref{higher-dimensions}
+        \\
+        $h_d(k)$
+        & $d\ge 4$
+        & $(d+2)t$
+        & $O_d(k^{d-1})$
+        & This work (\secref{halfspace-bounds})
+        \\
+        $H_d(k)$
+        & $d\ge 4$
+        & $\Omega_d(k^{d-1})$
+        & $k^d/d!+O_d(k^{d-1})$
+        & \thmref{higher-dimensions}, Bai~\cite{b-otcruh-26}
+        \\
+        $H_d(1)$
+        & any $d$
+        & $2(d+1)$
+        & $2(d+1)$
+        & Perles~\cite{p-httai-93}
+        \\
+        $C_d(1)$
+        & any $d$
+        & $2(d+1)$
+        & $2(d+1)$
+        & \Barany \& Perles~\cite{bp-cnc-90}
+        \\
+        \bottomrule
+    \end{tabular}
+    \caption{Summary of bounds for robust Helly and \Caratheodory numbers
+       for fixed dimension $d$ and tolerance $k \ge 0$, with $t = k + 1$.
+       Entries marked ``this work'' follow from our main theorems.}
+    \label{tab:large-summary}
+\end{table}
+
+\end{document}
