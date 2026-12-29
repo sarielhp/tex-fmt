@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 echo "Getting performance metrics"
-DIR="$(mktemp -d)"
+DIR="$(mktemp -d -p /dev/shm)"
+trap 'rm -rf "$DIR"' EXIT
 cp -r ../tests/* "$DIR"
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-
-calc(){ awk "BEGIN { print ""$*"" }"; }
+cargo build --release
 
 echo
 echo -n "Test files: $(find "$DIR"/*/source/* "$DIR"/*/target/* | wc -l) files,"
@@ -14,39 +13,14 @@ echo
 
 # tex-fmt
 TEXFMTFILE="hyperfine-tex-fmt.csv"
-hyperfine --warmup 10 \
-    --min-runs 20 \
+hyperfine --shell=default --warmup 20 \
+    --min-runs 100 \
     --export-csv $TEXFMTFILE \
     --command-name "tex-fmt" \
     --prepare "cp -r ../tests/* $DIR" \
     "../target/release/tex-fmt $DIR/*/source/* $DIR/*/target/*"
 
-# latexindent
-LATEXINDENTFILE="hyperfine-latexindent.csv"
-hyperfine --warmup 0 \
-    --export-csv $LATEXINDENTFILE \
-    --runs 1 \
-    --command-name "latexindent" \
-    --prepare "cp -r ../tests/* $DIR" \
-    "latexindent $DIR/*/source/* $DIR/*/target/*"
-
-# latexindent -m
-LATEXINDENTMFILE="hyperfine-latexindent-m.csv"
-hyperfine --warmup 0 \
-    --export-csv $LATEXINDENTMFILE \
-    --runs 1 \
-    --command-name "latexindent -m" \
-    --prepare "cp -r ../tests/* $DIR" \
-    "latexindent -m $DIR/*/source/* $DIR/*/target/*"
-
-# print results
-TEXFMT=$(cat $TEXFMTFILE | tail -n 1 | cut -d "," -f 2)
-echo "tex-fmt: ${TEXFMT}s"
-
-LATEXINDENT=$(cat $LATEXINDENTFILE | tail -n 1 | cut -d "," -f 2)
-LATEXINDENTTIMES=$(calc "$LATEXINDENT"/"$TEXFMT")
-echo "latexindent: ${LATEXINDENT}s, x$LATEXINDENTTIMES"
-
-LATEXINDENTM=$(cat $LATEXINDENTMFILE | tail -n 1 | cut -d "," -f 2)
-LATEXINDENTMTIMES=$(calc "$LATEXINDENTM"/"$TEXFMT")
-echo "latexindent -m: ${LATEXINDENTM}s, x$LATEXINDENTMTIMES"
+# hyperfine does not print the median
+median(){ awk -F, 'NR==1{for(i=1;i<=NF;i++)if($i~/median/){c=i;break}}NR==2{print $c}' "$1"; }
+TEXFMT=$(median $TEXFMTFILE)
+echo "tex-fmt median: ${TEXFMT}s"

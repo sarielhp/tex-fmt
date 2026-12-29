@@ -16,13 +16,21 @@ tex-fmt is a LaTeX formatter written in Rust (edition 2021). `src/bin.rs` provid
 - `cargo doc`: generate documentation for the internals.
 - `just wasm`: build the browser package; requires the WASM target, wasm-bindgen, and wasm-opt.
 
+## Performance
+
+- `just perf`: time formatting the test files with hyperfine and print the median.
+- `just callgrind`: count instructions for one run over the test files and list the busiest functions; the full output is in `extra/callgrind.txt`. Counts are deterministic, so prefer this for comparing small changes.
+- `just prof`: record a flamegraph (`extra/flamegraph.svg`) and text profile (`extra/profile.txt`). This needs sudo, so agents should ask the user to run it and then read `extra/profile.txt`.
+
+These commands are CPU-intensive; run them only when measuring a change.
+
 ## Coding Style & Naming Conventions
 
 Use rustfmt with the repository's 80-column maximum and default four-space Rust indentation. Follow existing `snake_case` names for modules, functions, and variables, and `PascalCase` for types. The library enables Clippy's pedantic warnings. Keep formatting behavior in the relevant focused module.
 
 ## Testing Guidelines
 
-Use Rust's built-in test framework. Add regression fixtures with descriptive directory names and identical filenames under `source/` and `target/`. The harness checks expected output and idempotence. Supply case-specific configuration when needed. No numeric coverage threshold is configured. CI tests stable Rust on Linux, macOS, and Windows.
+Use Rust's built-in test framework. Add regression fixtures with descriptive directory names and identical filenames under `source/` and `target/`. The harness checks expected output and idempotence. Supply case-specific configuration when needed. No numeric coverage threshold is configured. CI tests stable Rust on Linux, macOS, and Windows. Do not run clippy or performance tests too frequently. Never try to build the LaTeX documents as this is very slow.
 
 ## Commit & Pull Request Guidelines
 
@@ -31,6 +39,10 @@ Recent commits use short, direct subjects such as `Fix table regex bug`; no mand
 ## Configuration Tips
 
 The repository's `tex-fmt.toml` applies automatically when running inside this checkout. Use `--noconfig` or `--config <PATH>` for controlled experiments.
+
+## Discussion Style
+
+Keep explanations and questions brief and concise.
 
 ## This Fork (sarielhp/tex-fmt, branch `patched`)
 
@@ -48,7 +60,7 @@ upstream changes to the sections above merge cleanly.
   Never rebase or otherwise rewrite `patched`: it is checked out on
   several hosts and kept in step by `sync_all`, whose pulls fail on
   rewritten history. Expect conflicts mainly in `src/indent.rs`,
-  `src/format.rs` and `src/wrap.rs`.
+  `src/format.rs`, `src/args.rs` and `src/wrap.rs`.
 - Branch each upstream contribution from `upstream/main` (upstream pull
   requests target `main`), never from `patched`, keep it to one focused
   change, and disclose in the pull request that it was written with
@@ -66,7 +78,7 @@ upstream.
 
 | PR | Branch | Change | Opened | Status |
 |----|--------|--------|--------|--------|
-| [#163](https://github.com/WGUNDERWOOD/tex-fmt/pull/163) | `fix-left-right-pairing` | Pair `\left` with `\right` whatever their delimiters (fixes #72, #79, #133) | 2026-11-18 | Open |
+| [#163](https://github.com/WGUNDERWOOD/tex-fmt/pull/163) | `fix-left-right-pairing` | Pair `\left` with `\right` whatever their delimiters (fixes #72, #79, #133) | 2026-11-18 | Closed (unmerged) |
 
 Log:
 
@@ -78,12 +90,16 @@ Log:
   target changes by indentation only. Mergeable; CI had not run yet,
   awaiting the maintainer's approval of workflows for a first-time
   contributor.
+- 2026-12-18 #163 closed without merging by WGUNDERWOOD with the comment
+  "Now fixed, thanks." CI never ran and no review comments were posted.
+  Upstream implemented its own fix on 2026-12-16 in commit `746d3dd`
+  ("Treat `\left` and `\right` as delimiters", closing #124 and #72),
+  which shipped in v0.6.0 on 2026-12-20.
+- 2026-12-28 Merged `upstream/main` (v0.6.0, `130821d`) into `patched`,
+  dropping the bug fixes absorbed upstream and keeping the fork-only
+  features on top of v0.6.0.
 
-Candidates for later pull requests, if #163 is well received (one each):
-`\verb` with any delimiter; table fixes (verbatim and `tex-fmt: off`
-regions, blank lines, `\&`; char alignment is already upstream #146);
-atomic writes; `--args` fail-on-change; the `(:?` regex typo; `\begin`
-and `\end` ignored for indentation on lines with `\verb` (a negative
-indent after `\begin{center} \verb|x|`). Review
-findings for open upstream pull requests #151, #153, #155 and #156 could
-be posted as comments there.
+Remaining candidates for upstream pull requests (one each): atomic file
+writes and non-panicking stdout; `command-blocks`; `indent-delims` and
+`soft-delims`; `split-after-begin`; `\end{name}` delimiter reset;
+wrapping between `wrapmin` and `wraplen`; the `(:?` regex typo.

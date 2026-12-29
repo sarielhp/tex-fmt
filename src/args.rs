@@ -1,24 +1,38 @@
 //! Main arguments
 
 use crate::cli::get_cli_args;
-use crate::config::{get_config, get_config_args};
+use crate::config::{get_config, get_config_args, ConfigError};
 use crate::logging::{record_file_log, Log};
 use crate::search::find_files;
+use clap::{Parser, ValueEnum};
+use clap_complete::Shell;
 use colored::Colorize;
 use log::Level;
 use log::LevelFilter;
-use merge::Merge;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::path::PathBuf;
 
 const DISPLAY_HEADER_WIDTH: usize = 24;
 
+/// Default line length for wrapping
+const DEFAULT_WRAPLEN: usize = 80;
+
+/// Default number of characters to use as tab size
+const DEFAULT_TABSIZE: u8 = 2;
+
 /// Arguments passed to tex-fmt
-#[derive(Debug)]
+///
+/// The `--args` output lists the fields in this order, except for those
+/// marked `serde(skip)`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Args {
     /// Check formatting, do not modify files
     pub check: bool,
+    /// Show diff of changes, do not modify files
+    pub diff: bool,
     /// Print to stdout, do not modify files
     pub print: bool,
     /// Return non-0 exit code when modifying files
@@ -36,13 +50,21 @@ pub struct Args {
     /// Read from stdin and output to stdout
     pub stdin: bool,
     /// Path to config file
+    #[serde(serialize_with = "serialize_config")]
     pub config: Option<PathBuf>,
+    /// Verbosity level for log messages
+    #[serde(serialize_with = "serialize_verbosity")]
+    pub verbosity: LevelFilter,
     /// Extra list environments
     pub lists: Vec<String>,
     /// Extra verbatim environments
     pub verbatims: Vec<String>,
     /// Environments which are not indented
     pub no_indent_envs: Vec<String>,
+    /// Extra table environments
+    pub tables: Vec<String>,
+    /// Extra math environments to align
+    pub math: Vec<String>,
     /// Characters after which lines can be wrapped
     pub wrap_chars: Vec<char>,
     /// Opening delimiters whose pairs affect indentation
@@ -51,177 +73,482 @@ pub struct Args {
     pub soft_delims: Vec<char>,
     /// Command blocks which indent their contents: opening command,
     /// middle commands, closing command
+    #[serde(serialize_with = "serialize_command_blocks")]
     pub command_blocks: Vec<Vec<String>>,
-    /// Verbosity level for log messages
-    pub verbosity: LevelFilter,
-    /// Print arguments and exit
-    pub arguments: bool,
+    /// Enable table formatting
+    pub format_tables: bool,
+    /// Enable mathematics formatting
+    pub format_math: bool,
+    /// Indent the contents of sectioning commands
+    pub indent_sections: bool,
+    /// Put the text after `\begin{env}` and its arguments on a new line
+    pub split_after_begin: bool,
     /// List of files to be formatted
     pub files: Vec<PathBuf>,
     /// Recursive search for files
     pub recursive: bool,
-    /// Enable table formatting
-    pub format_tables: bool,
-    /// Put the text after `\begin{env}` and its arguments on a new line
-    pub split_after_begin: bool,
+    /// Print arguments and exit
+    #[serde(skip)]
+    pub arguments: bool,
+}
+
+/// Display the config path in `--args` output
+// serde requires a reference to the field.
+#[allow(clippy::ref_option)]
+fn serialize_config<S: Serializer>(
+    config: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match config {
+        None => serializer.serialize_str("None"),
+        Some(c) => serializer.serialize_str(&c.display().to_string()),
+    }
+}
+
+/// Display the verbosity in lowercase in `--args` output
+// serde requires a reference to the field.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn serialize_verbosity<S: Serializer>(
+    verbosity: &LevelFilter,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&verbosity.to_string().to_lowercase())
+}
+
+/// Display each command block on one line in `--args` output
+fn serialize_command_blocks<S: Serializer>(
+    blocks: &[Vec<String>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let lines: Vec<String> = blocks.iter().map(|b| b.join(" ")).collect();
+    lines.serialize(serializer)
 }
 
 /// Arguments using Options to track CLI/config file/default values
-#[derive(Clone, Debug, Merge)]
+///
+/// Both the CLI and config files are read directly into this struct.
+/// Fields marked `arg(skip)` cannot be set from the CLI, and fields marked
+/// `serde(skip)` cannot be set from a config file. Unknown config keys are
+/// ignored. The order of the fields sets the order of the CLI options.
+///
+/// CLI flags use `num_args = 0` with `default_missing_value` rather than
+/// `ArgAction::SetTrue`, so that an absent flag is `None` rather than
+/// `Some(false)` and does not override the config file.
+#[derive(Clone, Debug, Default, Deserialize, Parser)]
+#[serde(rename_all = "kebab-case")]
+#[command(
+    name = "tex-fmt",
+    author = "William George Underwood, wg.underwood13@gmail.com",
+    about = clap::crate_description!(),
+    long_about = None,
+    version = clap::crate_version!(),
+    before_help = concat!("tex-fmt ", clap::crate_version!()),
+)]
 #[allow(clippy::missing_docs_in_private_items)]
 pub struct OptionArgs {
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Check formatting, do not modify files"
+    )]
     pub check: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Show diff of changes, do not modify files"
+    )]
+    pub diff: Option<bool>,
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Print to stdout, do not modify files"
+    )]
     pub print: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Format files and return non-zero exit code if files are modified"
+    )]
     pub fail_on_change: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        id = "nowrap",
+        short = 'n',
+        long = "nowrap",
+        num_args = 0,
+        default_missing_value = "false",
+        help = "Do not wrap long lines"
+    )]
     pub wrap: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "N",
+        help = format!("Line length for wrapping [default: {DEFAULT_WRAPLEN}]")
+    )]
     pub wraplen: Option<usize>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(skip)]
     pub wrapmin: Option<usize>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        help = format!(
+            "Number of characters to use as tab size [default: {DEFAULT_TABSIZE}]"
+        )
+    )]
     pub tabsize: Option<u8>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        id = "usetabs",
+        long = "usetabs",
+        num_args = 0,
+        default_missing_value = "tab",
+        value_enum,
+        help = "Use tabs instead of spaces for indentation"
+    )]
     pub tabchar: Option<TabChar>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Process stdin as a single file, output to stdout"
+    )]
     pub stdin: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(skip)]
+    #[arg(long, value_name = "PATH", help = "Path to config file")]
     pub config: Option<PathBuf>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(skip)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Do not read any config file"
+    )]
     pub noconfig: Option<bool>,
-    #[merge(strategy = merge::vec::append)]
+    #[serde(default)]
+    #[arg(skip)]
     pub lists: Vec<String>,
-    #[merge(strategy = merge::vec::append)]
+    #[serde(default)]
+    #[arg(skip)]
     pub verbatims: Vec<String>,
-    #[merge(strategy = merge::vec::append)]
+    #[serde(default)]
+    #[arg(skip)]
     pub no_indent_envs: Vec<String>,
-    #[merge(strategy = merge_wrap_chars)]
+    #[serde(default)]
+    #[arg(skip)]
+    pub tables: Vec<String>,
+    #[serde(default)]
+    #[arg(skip)]
+    pub math: Vec<String>,
+    #[serde(default)]
+    #[arg(skip)]
     pub wrap_chars: Vec<char>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(skip)]
     pub indent_delims: Option<Vec<char>>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(skip)]
     pub soft_delims: Option<Vec<char>>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(default, deserialize_with = "deserialize_command_blocks")]
+    #[arg(skip)]
     pub command_blocks: Option<Vec<Vec<String>>>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(skip)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Show info messages"
+    )]
+    pub verbose: Option<bool>,
+    #[serde(skip)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Hide warning messages"
+    )]
+    pub quiet: Option<bool>,
+    #[serde(skip)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Show trace messages"
+    )]
+    pub trace: Option<bool>,
+    #[serde(skip)]
+    #[arg(
+        long,
+        value_name = "SHELL",
+        help = "Generate shell completion script"
+    )]
+    pub completion: Option<Shell>,
+    #[serde(skip)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Generate man page"
+    )]
+    pub man: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_verbosity")]
+    #[arg(skip)]
     pub verbosity: Option<LevelFilter>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(skip)]
+    #[arg(
+        id = "args",
+        long = "args",
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Print arguments passed to tex-fmt and exit"
+    )]
     pub arguments: Option<bool>,
-    #[merge(strategy = merge::vec::append)]
+    #[serde(skip)]
+    #[arg(value_name = "files", help = "List of files to be formatted")]
     pub files: Vec<PathBuf>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[serde(skip)]
+    #[arg(
+        short,
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Recursively search for files to format"
+    )]
     pub recursive: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Format tables"
+    )]
     pub format_tables: Option<bool>,
-    #[merge(strategy= merge::option::overwrite_none)]
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Format mathematics"
+    )]
+    pub format_math: Option<bool>,
+    #[arg(
+        long,
+        num_args = 0,
+        default_missing_value = "true",
+        help = "Indent the contents of sections"
+    )]
+    pub indent_sections: Option<bool>,
+    #[arg(skip)]
     pub split_after_begin: Option<bool>,
 }
 
-fn merge_wrap_chars(left: &mut Vec<char>, right: Vec<char>) {
-    if !left.is_empty() {
-        return;
+/// Read `command-blocks` from a config file: an array of blocks, each an
+/// array of command names (opening, middle and closing), with or without a
+/// backslash
+fn deserialize_command_blocks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Vec<String>>>, D::Error> {
+    let raw: Vec<Vec<String>> = Vec::deserialize(deserializer)?;
+    let blocks = raw
+        .into_iter()
+        .map(|block| {
+            let names = block
+                .into_iter()
+                .map(|s| {
+                    let s = s.strip_prefix('\\').unwrap_or(&s);
+                    if s.is_empty()
+                        || !s.chars().all(|c| c.is_ascii_alphabetic())
+                    {
+                        return Err(serde::de::Error::custom(format!(
+                            "{s:?} is not a command name"
+                        )));
+                    }
+                    Ok(s.to_owned())
+                })
+                .collect::<Result<Vec<String>, D::Error>>()?;
+            if names.len() < 2 {
+                return Err(serde::de::Error::custom(
+                    "each block needs an opening and a closing command",
+                ));
+            }
+            Ok(names)
+        })
+        .collect::<Result<Vec<Vec<String>>, D::Error>>()?;
+    check_block_roles(&blocks).map_err(serde::de::Error::custom)?;
+    Ok(Some(blocks))
+}
+
+/// Each command must have one role (opening, middle or closing) in all
+/// blocks; a closing command may end several blocks, as `\EndFor` ends
+/// both `\For` and `\ForAll`
+fn check_block_roles(blocks: &[Vec<String>]) -> Result<(), String> {
+    let mut roles: Vec<(&str, &str)> = vec![];
+    for block in blocks {
+        let last = block.len() - 1;
+        for (i, name) in block.iter().enumerate() {
+            let role = match i {
+                0 => "an opening",
+                i if i == last => "a closing",
+                _ => "a middle",
+            };
+            if block[..i].contains(name) {
+                return Err(format!("\\{name} appears twice in one block"));
+            }
+            match roles.iter().find(|(n, _)| n == name) {
+                Some((_, r)) if *r != role => {
+                    return Err(format!(
+                        "\\{name} is both {r} and {role} command"
+                    ));
+                }
+                Some(_) => {}
+                None => roles.push((name, role)),
+            }
+        }
     }
-    *left = right;
+    Ok(())
+}
+
+/// Read a verbosity level from a config file, allowing aliases
+fn deserialize_verbosity<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LevelFilter>, D::Error> {
+    let level = String::deserialize(deserializer)?;
+    match level.as_str() {
+        "error" | "quiet" => Ok(Some(LevelFilter::Error)),
+        "warn" => Ok(Some(LevelFilter::Warn)),
+        "info" | "verbose" => Ok(Some(LevelFilter::Info)),
+        "trace" => Ok(Some(LevelFilter::Trace)),
+        _ => Err(serde::de::Error::unknown_variant(
+            &level,
+            &["error", "quiet", "warn", "info", "verbose", "trace"],
+        )),
+    }
 }
 
 /// Character to use for indentation
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum TabChar {
     Tab,
     Space,
 }
 
-impl fmt::Display for TabChar {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Tab => write!(f, "tab"),
-            Self::Space => write!(f, "space"),
+impl OptionArgs {
+    /// Fill in arguments not yet set from `other`, which has lower priority.
+    /// Every field must be listed, so that new fields cannot be forgotten.
+    pub fn merge(&mut self, other: Self) {
+        macro_rules! merge_fields {
+            (
+                $this:ident, $other:ident,
+                fill: [$($fill:ident),* $(,)?],
+                append: [$($append:ident),* $(,)?],
+                replace_if_empty: [$($replace:ident),* $(,)?],
+                skip: [$($skip:ident),* $(,)?] $(,)?
+            ) => {
+                // A compile error here means a field is missing from the
+                // lists in the `merge_fields!` call below.
+                let Self {
+                    $($fill,)* $($append,)* $($replace,)* $($skip: _,)*
+                } = $other;
+                $($this.$fill = $this.$fill.take().or($fill);)*
+                $($this.$append.extend($append);)*
+                $(if $this.$replace.is_empty() {
+                    $this.$replace = $replace;
+                })*
+            };
         }
+        merge_fields!(self, other,
+            fill: [check, diff, print, fail_on_change, wrap, wraplen, wrapmin,
+                   tabsize, tabchar, stdin, config, noconfig, indent_delims,
+                   soft_delims, command_blocks, verbosity, arguments,
+                   recursive, format_tables, format_math, indent_sections,
+                   split_after_begin],
+            append: [lists, verbatims, no_indent_envs, tables, math, files],
+            replace_if_empty: [wrap_chars],
+            skip: [verbose, quiet, trace, completion, man],
+        );
     }
-}
 
-impl Default for OptionArgs {
-    fn default() -> Self {
-        let lists = vec![
-            "itemize",
-            "enumerate",
-            "description",
-            "inlineroman",
-            "inventory",
-        ]
-        .into_iter()
-        .map(std::borrow::ToOwned::to_owned)
-        .collect();
-        let verbatims =
-            vec!["verbatim", "Verbatim", "lstlisting", "minted", "comment"]
-                .into_iter()
-                .map(std::borrow::ToOwned::to_owned)
-                .collect();
-        let no_indent_envs = vec!["document"]
-            .into_iter()
-            .map(std::borrow::ToOwned::to_owned)
-            .collect();
-        let wrap_chars = vec![' '];
+    /// Construct the default arguments, which are used for any argument not
+    /// set from the CLI or a config file. Every argument which is unwrapped
+    /// in [`Args::from`] must have a default here.
+    #[must_use]
+    pub fn defaults() -> Self {
         Self {
             check: Some(false),
+            diff: Some(false),
             print: Some(false),
             fail_on_change: Some(false),
             wrap: Some(true),
-            wraplen: Some(80),
-            wrapmin: None,
-            tabsize: Some(2),
+            wraplen: Some(DEFAULT_WRAPLEN),
+            tabsize: Some(DEFAULT_TABSIZE),
             tabchar: Some(TabChar::Space),
             stdin: Some(false),
-            config: None,
-            noconfig: Some(false),
-            lists,
-            verbatims,
-            no_indent_envs,
-            wrap_chars,
+            lists: [
+                "itemize",
+                "enumerate",
+                "description",
+                "inlineroman",
+                "inventory",
+            ]
+            .map(String::from)
+            .into(),
+            verbatims: [
+                "verbatim",
+                "Verbatim",
+                "lstlisting",
+                "minted",
+                "comment",
+                "filecontents",
+                "filecontents*",
+            ]
+            .map(String::from)
+            .into(),
+            no_indent_envs: vec!["document".to_string()],
+            tables: ["tabular", "tabularx", "longtable", "xltabular"]
+                .map(String::from)
+                .into(),
+            math: [
+                "align",
+                "align*",
+                "aligned",
+                "alignat",
+                "alignat*",
+                "alignedat",
+                "flalign",
+                "flalign*",
+                "split",
+                "eqnarray",
+                "eqnarray*",
+                "array",
+                "cases",
+                "matrix",
+                "pmatrix",
+                "bmatrix",
+                "Bmatrix",
+                "vmatrix",
+                "Vmatrix",
+                "smallmatrix",
+            ]
+            .map(String::from)
+            .into(),
+            wrap_chars: vec![' '],
             indent_delims: Some(vec!['{', '(', '[']),
             soft_delims: Some(vec![]),
             command_blocks: Some(vec![]),
             verbosity: Some(LevelFilter::Warn),
             arguments: Some(false),
-            files: vec![],
             recursive: Some(false),
             format_tables: Some(false),
+            format_math: Some(false),
+            indent_sections: Some(false),
             split_after_begin: Some(false),
-        }
-    }
-}
-
-impl OptionArgs {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            check: None,
-            print: None,
-            fail_on_change: None,
-            wrap: None,
-            wraplen: None,
-            wrapmin: None,
-            tabsize: None,
-            tabchar: None,
-            stdin: None,
-            config: None,
-            noconfig: None,
-            lists: vec![],
-            verbatims: vec![],
-            no_indent_envs: vec![],
-            wrap_chars: vec![],
-            indent_delims: None,
-            soft_delims: None,
-            command_blocks: None,
-            verbosity: None,
-            arguments: None,
-            files: vec![],
-            recursive: None,
-            format_tables: None,
-            split_after_begin: None,
+            ..Self::default()
         }
     }
 }
@@ -230,21 +557,19 @@ impl OptionArgs {
 ///
 /// # Errors
 ///
-/// Returns an error message if the config file cannot be read or parsed.
-pub fn get_args() -> Result<Args, String> {
+/// This function returns an error if the config file cannot be read or
+/// parsed.
+pub fn get_args() -> Result<Args, ConfigError> {
     // get args from CLI
     let mut args: OptionArgs = get_cli_args(None);
 
-    let config = get_config(&args)?;
-    let config_args: Option<OptionArgs> = get_config_args(config)?;
-
     // merge config_args into args
-    if let Some(c) = config_args {
+    if let Some(c) = get_config_args(get_config(&args)?)? {
         args.merge(c);
     }
 
     // merge default args into args
-    args.merge(OptionArgs::default());
+    args.merge(OptionArgs::defaults());
     Ok(Args::from(args))
 }
 
@@ -254,7 +579,7 @@ impl Args {
     /// # Panics
     ///
     /// This function panics when called on `OptionArgs` with `None` fields.
-    /// However this should never happen as merging in `OptionArgs::default()`
+    /// However this should never happen as merging in `OptionArgs::defaults()`
     /// should overwrite any `None` fields except for `wrapmin`.
     #[must_use]
     pub fn from(args: OptionArgs) -> Self {
@@ -270,10 +595,11 @@ impl Args {
 
         Self {
             check: args.check.unwrap(),
+            diff: args.diff.unwrap(),
             print: args.print.unwrap(),
             fail_on_change: args.fail_on_change.unwrap(),
             wrap: args.wrap.unwrap(),
-            wraplen: args.wraplen.unwrap(),
+            wraplen,
             wrapmin,
             tabsize: args.tabsize.unwrap(),
             tabchar: args.tabchar.unwrap(),
@@ -282,6 +608,8 @@ impl Args {
             lists: args.lists,
             verbatims: args.verbatims,
             no_indent_envs: args.no_indent_envs,
+            tables: args.tables,
+            math: args.math,
             wrap_chars: args.wrap_chars,
             indent_delims: args.indent_delims.unwrap(),
             soft_delims: args.soft_delims.unwrap(),
@@ -291,6 +619,8 @@ impl Args {
             files: args.files,
             recursive: args.recursive.unwrap(),
             format_tables: args.format_tables.unwrap(),
+            format_math: args.format_math.unwrap(),
+            indent_sections: args.indent_sections.unwrap(),
             split_after_begin: args.split_after_begin.unwrap(),
         }
     }
@@ -302,6 +632,9 @@ impl Args {
 
         // stdin implies print
         self.print |= self.stdin;
+
+        // diff implies check
+        self.check |= self.diff;
 
         // Add .tex to any pathless non-dir file
         for file in &mut self.files {
@@ -398,21 +731,17 @@ impl Args {
         self.lists.dedup();
         self.verbatims.dedup();
         self.no_indent_envs.dedup();
+        self.tables.dedup();
+        self.math.dedup();
         self.wrap_chars.dedup();
         self.files.dedup();
-
-        // Print arguments and exit
-        if self.arguments {
-            println!("{self}");
-            std::process::exit(0);
-        }
         exit_code
     }
 }
 
 impl Default for Args {
     fn default() -> Self {
-        Self::from(OptionArgs::default())
+        Self::from(OptionArgs::defaults())
     }
 }
 
@@ -440,6 +769,7 @@ fn display_args_list(
             write!(
                 f,
                 "\n  {:<width$} {}",
+                // Match the padding of the bold names in `display_arg_line`.
                 "".bold().to_string(),
                 x,
                 width = DISPLAY_HEADER_WIDTH
@@ -449,66 +779,31 @@ fn display_args_list(
     Ok(())
 }
 
+/// Text of a value in `--args` output
+fn display_value(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl fmt::Display for Args {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let char_list = |v: &[char]| -> Vec<String> {
-            v.iter().map(std::string::ToString::to_string).collect()
+        let toml::Value::Table(table) =
+            toml::Value::try_from(self).map_err(|_| fmt::Error)?
+        else {
+            return Err(fmt::Error);
         };
-        let wrap_chars: Vec<String> = self
-            .wrap_chars
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
         write!(f, "{}", "tex-fmt".magenta().bold())?;
-        display_arg_line(f, "check", &self.check.to_string())?;
-        display_arg_line(f, "print", &self.print.to_string())?;
-        display_arg_line(
-            f,
-            "fail-on-change",
-            &self.fail_on_change.to_string(),
-        )?;
-        display_arg_line(f, "wrap", &self.wrap.to_string())?;
-        display_arg_line(f, "wraplen", &self.wraplen.to_string())?;
-        display_arg_line(f, "wrapmin", &self.wrapmin.to_string())?;
-        display_arg_line(f, "tabsize", &self.tabsize.to_string())?;
-        display_arg_line(f, "tabchar", &self.tabchar.to_string())?;
-        display_arg_line(f, "stdin", &self.stdin.to_string())?;
-        match &self.config {
-            None => display_arg_line(f, "config", "None")?,
-            Some(c) => display_arg_line(f, "config", &c.display().to_string())?,
+        for (name, value) in &table {
+            if let toml::Value::Array(values) = value {
+                let values: Vec<String> =
+                    values.iter().map(display_value).collect();
+                display_args_list(&values, name, f)?;
+            } else {
+                display_arg_line(f, name, &display_value(value))?;
+            }
         }
-        display_arg_line(
-            f,
-            "verbosity",
-            &self.verbosity.to_string().to_lowercase(),
-        )?;
-        display_args_list(&self.lists, "lists", f)?;
-        display_args_list(&self.verbatims, "verbatims", f)?;
-        display_args_list(&self.no_indent_envs, "no-indent-envs", f)?;
-        display_args_list(&wrap_chars, "wrap-chars", f)?;
-        display_args_list(&char_list(&self.indent_delims), "indent-delims", f)?;
-        display_args_list(&char_list(&self.soft_delims), "soft-delims", f)?;
-        let blocks: Vec<String> =
-            self.command_blocks.iter().map(|b| b.join(" ")).collect();
-        display_args_list(&blocks, "command-blocks", f)?;
-        display_arg_line(f, "format-tables", &self.format_tables.to_string())?;
-        display_arg_line(
-            f,
-            "split-after-begin",
-            &self.split_after_begin.to_string(),
-        )?;
-        display_args_list(
-            &self
-                .files
-                .clone()
-                .into_iter()
-                .map(|e| e.into_os_string().into_string().unwrap())
-                .collect::<Vec<String>>(),
-            "files",
-            f,
-        )?;
-
-        // Do not print `arguments` or `noconfig` fields
         Ok(())
     }
 }

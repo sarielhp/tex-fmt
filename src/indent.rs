@@ -1,41 +1,25 @@
 //! Utilities for indenting source lines
 
 use crate::args::Args;
-use crate::comments::{find_comment_index, remove_comment};
-use crate::format::{Pattern, State};
-use crate::logging::{record_line_log, Log};
+use crate::comments::Line;
+use crate::environment::EnvironmentMatcher;
+use crate::format::{section_command, Pattern, State};
+use crate::logging::Log;
 use crate::regexes::{ENV_BEGIN, ENV_END, ITEM};
-use crate::verbatim::strip_verbs;
-use core::cmp::max;
+use core::cmp::min;
 use log::Level;
 use log::LevelFilter;
 use std::iter::Peekable;
 use std::path::Path;
 use std::str::Chars;
 
-/// Delimiter pairs which may affect indentation, as (opening, closing)
-const DELIMS: [(char, char); 3] = [('{', '}'), ('(', ')'), ('[', ']')];
-
 /// Information on the indentation state of a line
 #[derive(Debug, Clone)]
 pub struct Indent {
     /// The indentation level of a line
-    pub actual: i32,
+    pub actual: i16,
     /// The visual indentation level of a line
-    pub visual: i32,
-    /// The number of soft delimiters left open in the current paragraph
-    pub soft: i32,
-    /// The number of delimiters left open overall
-    pub depth: i32,
-}
-
-impl Indent {
-    /// Width of the visual indentation in characters; a negative indent,
-    /// already reported, counts as none
-    #[must_use]
-    pub fn width(&self, tabsize: u8) -> usize {
-        usize::try_from(self.visual).unwrap_or(0) * usize::from(tabsize)
-    }
+    pub visual: i16,
 }
 
 impl Indent {
@@ -45,8 +29,6 @@ impl Indent {
         Self {
             actual: 0,
             visual: 0,
-            soft: 0,
-            depth: 0,
         }
     }
 }
@@ -57,133 +39,143 @@ impl Default for Indent {
     }
 }
 
-/// Calculate total indentation change due to the current line
-fn get_diff(
-    line: &str,
-    pattern: &Pattern,
-    lists_begin: &[String],
-    lists_end: &[String],
-    no_indent_envs_begin: &[String],
-    no_indent_envs_end: &[String],
-) -> i32 {
-    // Environments inside \verb|...| do not count
-    let stripped;
-    let line = if pattern.contains_verb {
-        stripped = strip_verbs(line);
-        stripped.as_str()
-    } else {
-        line
-    };
+/// Number of sectioning levels, from `\part` to `\subsubsection`
+const SECTION_LEVELS: usize = 5;
 
-    // Indentation for environments
-    let mut diff: i32 = 0;
-    if pattern.contains_env_begin && line.contains(ENV_BEGIN) {
-        if no_indent_envs_begin.iter().any(|r| line.contains(r)) {
-            return 0;
-        }
-        diff += 1;
-        diff += i32::from(lists_begin.iter().any(|r| line.contains(r)));
-    } else if pattern.contains_env_end && line.contains(ENV_END) {
-        if no_indent_envs_end.iter().any(|r| line.contains(r)) {
-            return 0;
-        }
-        diff -= 1;
-        diff -= i32::from(lists_end.iter().any(|r| line.contains(r)));
-    }
-
-    diff
+/// Sectioning commands whose contents are currently being indented
+#[derive(Debug, Clone, Copy)]
+pub struct Sections {
+    /// Number of open environments
+    envs: i16,
+    /// Number of open environments when each level was started, if open
+    open: [Option<i16>; SECTION_LEVELS],
 }
 
-/// Calculate dedentation for the current line
-fn get_back(
-    line: &str,
-    pattern: &Pattern,
-    state: &State,
-    lists_end: &[String],
-    no_indent_envs_end: &[String],
-) -> i32 {
-    // Only need to dedent if indentation is present
-    if state.indent.actual == 0 {
-        return 0;
-    }
-    let mut back: i32 = 0;
-
-    // Environments inside \verb|...| do not count
-    let stripped;
-    let line = if pattern.contains_verb {
-        stripped = strip_verbs(line);
-        stripped.as_str()
-    } else {
-        line
-    };
-
-    // Calculate dedentation for environments
-    if pattern.contains_env_end && line.contains(ENV_END) {
-        // Some environments are not indented
-        if no_indent_envs_end.iter().any(|r| line.contains(r)) {
-            return 0;
+impl Sections {
+    /// Construct a state with no open sections
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            envs: 0,
+            open: [None; SECTION_LEVELS],
         }
-        // List environments get double indents for indenting items
-        for r in lists_end {
-            if line.contains(r) {
-                return 2;
+    }
+
+    /// Number of open sections
+    fn depth(&self) -> i16 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let depth = self.open.iter().flatten().count() as i16;
+        depth
+    }
+
+    /// Update the open sections for a line and return its extra indent.
+    /// Sections close at the next command of the same or a higher level,
+    /// or at the end of the environment they were started in.
+    /// Commands inside braces, such as in macro definitions, are ignored.
+    fn update(&mut self, code: &str, pattern: &Pattern, braces: i16) -> i16 {
+        if pattern.contains_env_begin || pattern.contains_env_end {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap
+            )]
+            let change = code.matches(ENV_BEGIN).count() as i16
+                - code.matches(ENV_END).count() as i16;
+            self.envs = self.envs.saturating_add(change);
+            let envs = self.envs;
+            for open in &mut self.open {
+                if open.is_some_and(|start| start > envs) {
+                    *open = None;
+                }
             }
         }
-        // Other environments get single indents
-        back = 1;
-    } else if pattern.contains_item && line.contains(ITEM) {
-        // Deindent items to make the rest of item environment appear indented
-        back += 1;
+        let level = code
+            .trim_start()
+            .strip_prefix('\\')
+            .filter(|_| pattern.contains_section && braces == 0)
+            .and_then(|rest| section_command(rest.as_bytes()))
+            .filter(|(_, after)| matches!(after.first(), Some(b'{' | b'[')))
+            .map(|(level, _)| level);
+        let Some(level) = level else {
+            return self.depth();
+        };
+        self.open[level..].fill(None);
+        let depth = self.depth();
+        self.open[level] = Some(self.envs);
+        depth
     }
-
-    back
 }
 
-/// Delimiter depth and soft delimiter count recorded at a `\begin{...}`
+impl Default for Sections {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct IndentEnvironments<T> {
+    lists: EnvironmentMatcher<T>,
+    no_indent: EnvironmentMatcher<T>,
+}
+
+impl IndentEnvironments<Vec<String>> {
+    pub(crate) fn new(lists: &[String], no_indent: &[String]) -> Self {
+        Self {
+            lists: EnvironmentMatcher::new(lists),
+            no_indent: EnvironmentMatcher::new(no_indent),
+        }
+    }
+}
+
+/// Return the indentation change for the next line and the current line's dedent.
+#[inline]
+fn environment_indent(
+    line: &str,
+    pattern: &Pattern,
+    previous: i16,
+    environments: &IndentEnvironments<impl AsRef<[String]>>,
+) -> (i16, i16) {
+    if !(pattern.contains_env_begin
+        || pattern.contains_env_end
+        || pattern.contains_item)
+    {
+        return (0, 0);
+    }
+    let begins = pattern.contains_env_begin && line.contains(ENV_BEGIN);
+    let ends = pattern.contains_env_end && line.contains(ENV_END);
+    let closing = if ends && !environments.no_indent.ends_on(line) {
+        1 + i16::from(environments.lists.ends_on(line))
+    } else {
+        0
+    };
+    let change = if begins {
+        if environments.no_indent.begins_on(line) {
+            0
+        } else {
+            1 + i16::from(environments.lists.begins_on(line))
+        }
+    } else {
+        -closing
+    };
+    let dedent = if previous == 0 {
+        0
+    } else if ends {
+        closing
+    } else {
+        i16::from(pattern.contains_item && line.contains(ITEM))
+    };
+    (change, dedent)
+}
+
+/// Delimiter counts recorded at a `\begin{...}`
 #[derive(Debug, Clone)]
 pub struct EnvMark {
     /// Name of the environment
     name: String,
-    /// Delimiter depth at the `\begin`
-    depth: i32,
-    /// Number of open soft delimiters at the `\begin`
-    soft: i32,
-}
-
-/// Running delimiter count for one line
-struct DelimCount {
-    /// Change in indentation, negative for indenting
-    diff: i32,
-    /// Largest dedent reached on the line
-    back: i32,
-    /// Number of soft delimiters open in the current paragraph
-    soft: i32,
-    /// Number of delimiters open overall
-    depth: i32,
-}
-
-impl DelimCount {
-    fn open(&mut self, is_soft: bool) {
-        self.soft += i32::from(is_soft);
-        self.depth += 1;
-        self.diff -= 1;
-    }
-
-    /// A soft closing delimiter without an open partner is ignored
-    fn close(&mut self, is_soft: bool) {
-        if !is_soft || self.soft > 0 {
-            self.soft -= i32::from(is_soft);
-            self.depth -= 1;
-            self.diff += 1;
-        }
-    }
-
-    /// Return to the delimiter state recorded at a `\begin`
-    fn reset(&mut self, mark: &EnvMark) {
-        self.diff += self.depth - mark.depth;
-        self.depth = mark.depth;
-        self.soft = mark.soft;
-    }
+    /// Open unescaped braces at the `\begin`
+    brace_depth: i16,
+    /// Open parentheses, brackets and escaped braces at the `\begin`
+    bracket_depth: i16,
+    /// Open `\left` and command-block delimiters at the `\begin`
+    other_depth: i16,
 }
 
 /// A command which affects delimiter counting
@@ -197,72 +189,7 @@ enum Command {
     Other,
 }
 
-/// Count the delimiters on a line, in order
-///
-/// Only delimiter pairs whose opening character is in `args.indent_delims`
-/// are counted. Those in `args.soft_delims` are soft: a soft closing
-/// delimiter without an open partner is ignored, and open ones are
-/// forgotten at a blank line. `\left` and `\right` always count as an
-/// opening and a closing delimiter, whichever delimiter follows them, and
-/// that delimiter is not counted again, so `\left\{ ... \right.` is
-/// balanced. The escaped braces `\{` and `\}` are counted, and are soft,
-/// exactly when `(` is, since they are math delimiters like `(` and `[`. At `\end{name}`, the delimiter state returns to the one
-/// at the matching `\begin{name}`, since an environment is a group.
-fn count_delims(
-    line: &str,
-    args: &Args,
-    count: &mut DelimCount,
-    envs: &mut Vec<EnvMark>,
-) {
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(b) = chars.next_if(|&n| n == '{' || n == '}') {
-                // Escaped braces follow the configuration of `(`
-                if args.indent_delims.contains(&'(') {
-                    let is_soft = args.soft_delims.contains(&'(');
-                    if b == '{' {
-                        count.open(is_soft);
-                    } else {
-                        count.close(is_soft);
-                    }
-                }
-            } else {
-                match read_command(&mut chars) {
-                    Command::Left => count.open(false),
-                    Command::Right => count.close(false),
-                    Command::Begin(name) => envs.push(EnvMark {
-                        name,
-                        depth: count.depth,
-                        soft: count.soft,
-                    }),
-                    Command::End(name) => {
-                        if let Some(i) =
-                            envs.iter().rposition(|m| m.name == name)
-                        {
-                            count.reset(&envs[i]);
-                            envs.truncate(i);
-                        }
-                    }
-                    Command::Name(name) => count_block(&name, args, count),
-                    Command::Other => {}
-                }
-            }
-        } else if let Some(&(open, _)) = DELIMS.iter().find(|&&(o, e)| {
-            (o == c || e == c) && args.indent_delims.contains(&o)
-        }) {
-            let is_soft = args.soft_delims.contains(&open);
-            if c == open {
-                count.open(is_soft);
-            } else {
-                count.close(is_soft);
-            }
-        }
-        count.back = max(count.diff, count.back);
-    }
-}
-
-/// Read the command or escaped character following a backslash
+/// Read the command or escaped character following a backslash.
 ///
 /// The delimiter after `\left` or `\right` and the name after `\begin` or
 /// `\end` are read as well.
@@ -271,8 +198,8 @@ fn read_command(chars: &mut Peekable<Chars>) -> Command {
         return Command::Other;
     };
     if !first.is_ascii_alphabetic() {
-        // An escaped character, such as \\ or \%, is skipped, but the math
-        // delimiters \( \) \[ \] still count as their bracket
+        // Skip escaped characters such as \\ or \%, but let \( \) \[ \]
+        // still count as their bracket.
         if !"()[]".contains(first) {
             chars.next();
         }
@@ -307,45 +234,12 @@ fn read_command(chars: &mut Peekable<Chars>) -> Command {
                 Command::End(env)
             }
         }
-        "verb" => {
-            // \verb|...| or \verb*|...| with any delimiter: skip the
-            // contents, which are not LaTeX
-            chars.next_if_eq(&'*');
-            if let Some(delim) = chars.next() {
-                while chars.next_if(|&c| c != delim).is_some() {}
-                chars.next();
-            }
-            Command::Other
-        }
         _ => Command::Name(name),
     }
 }
 
-/// Count a command which opens, continues or closes a command block
-///
-/// An opening command indents the following lines and a closing command
-/// ends that. A middle command, such as `\Else`, is dedented on its own
-/// line only, like `\item`.
-fn count_block(name: &str, args: &Args, count: &mut DelimCount) {
-    for block in &args.command_blocks {
-        let last = block.len() - 1;
-        if block[0] == name {
-            count.open(false);
-        } else if block[last] == name {
-            count.close(false);
-        } else if block[1..last].iter().any(|m| m == name) {
-            count.close(false);
-            count.back = max(count.diff, count.back);
-            count.open(false);
-        } else {
-            continue;
-        }
-        return;
-    }
-}
-
 /// Skip the delimiter after `\left` or `\right`: a control word such as
-/// `\langle`, a control symbol such as `\{`, or a character such as `(`
+/// `\langle`, a control symbol such as `\{`, or a character such as `(`.
 fn skip_delimiter(chars: &mut Peekable<Chars>) {
     while chars.next_if(|c| c.is_whitespace()).is_some() {}
     if chars.next() == Some('\\') {
@@ -357,54 +251,138 @@ fn skip_delimiter(chars: &mut Peekable<Chars>) {
     }
 }
 
-/// Calculate indentation properties of the current line
-#[allow(clippy::too_many_arguments)]
-fn get_indent(
-    line: &str,
-    prev_indent: &Indent,
-    pattern: &Pattern,
-    state: &State,
+/// Count a command which opens, continues or closes a command block.
+///
+/// An opening command indents the following lines and a closing command
+/// ends that. A middle command, such as `\Else`, is dedented on its own
+/// line only, like `\item`.
+fn count_block(
+    name: &str,
     args: &Args,
+    braces: i16,
+    brackets: i16,
+    other: &mut i16,
+    lowest: &mut i16,
+) {
+    for block in &args.command_blocks {
+        let last = block.len() - 1;
+        if block[0] == name {
+            *other += 1;
+        } else if block[last] == name {
+            if *other > 0 {
+                *other -= 1;
+            }
+        } else if block[1..last].iter().any(|m| m == name) {
+            if *other > 0 {
+                *other -= 1;
+                *lowest = min(*lowest, braces + brackets + *other);
+                *other += 1;
+            }
+        } else {
+            continue;
+        }
+        return;
+    }
+}
+
+/// Calculate delimiter-based indent and dedent, updating open braces,
+/// open brackets/parentheses/escaped braces, open `\left`/command-block
+/// delimiters, and open environments.
+///
+/// Closing delimiters with no open delimiter of their kind are ignored, so
+/// stray delimiters such as in `1)` do not dedent the rest of the document.
+/// Brackets and parentheses share a count, so `[0, 1)` is still balanced.
+/// Escaped braces `\{` and `\}` follow the configuration of `(`. At
+/// `\end{name}`, delimiter counts return to those recorded at the matching
+/// `\begin{name}`. Also returns whether an unmatched closing brace was
+/// ignored.
+fn get_diff_back_delim(
+    code: &str,
+    args: &Args,
+    braces: &mut i16,
+    brackets: &mut i16,
+    other: &mut i16,
     envs: &mut Vec<EnvMark>,
-    lists_begin: &[String],
-    lists_end: &[String],
-    no_indent_envs_begin: &[String],
-    no_indent_envs_end: &[String],
-) -> Indent {
-    let mut actual = prev_indent.actual;
-    let mut count = DelimCount {
-        diff: 0,
-        back: 0,
-        soft: prev_indent.soft,
-        depth: prev_indent.depth,
-    };
-    // Soft delimiters left open do not carry past a blank line
-    if line.trim().is_empty() {
-        actual -= count.soft;
-        count.depth -= count.soft;
-        count.soft = 0;
+) -> (i16, i16, bool) {
+    let start_total = *braces + *brackets + *other;
+    let mut lowest = start_total;
+    let mut unmatched_brace = false;
+    let count_braces = args.indent_delims.contains(&'{');
+    let count_brackets = args.indent_delims.contains(&'(');
+
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(b) = chars.next_if(|&n| n == '{' || n == '}') {
+                    // Escaped braces follow the configuration of `(`.
+                    if count_brackets {
+                        if b == '{' {
+                            *brackets += 1;
+                        } else if *brackets > 0 {
+                            *brackets -= 1;
+                        }
+                    }
+                } else {
+                    match read_command(&mut chars) {
+                        Command::Left => *other += 1,
+                        Command::Right => {
+                            if *other > 0 {
+                                *other -= 1;
+                            }
+                        }
+                        Command::Begin(name) => envs.push(EnvMark {
+                            name,
+                            brace_depth: *braces,
+                            bracket_depth: *brackets,
+                            other_depth: *other,
+                        }),
+                        Command::End(name) => {
+                            if let Some(i) =
+                                envs.iter().rposition(|m| m.name == name)
+                            {
+                                let mark = &envs[i];
+                                *braces = mark.brace_depth;
+                                *brackets = mark.bracket_depth;
+                                *other = mark.other_depth;
+                                envs.truncate(i);
+                            }
+                        }
+                        Command::Name(name) => count_block(
+                            &name,
+                            args,
+                            *braces,
+                            *brackets,
+                            other,
+                            &mut lowest,
+                        ),
+                        Command::Other => {}
+                    }
+                }
+            }
+            '{' if count_braces => *braces += 1,
+            '}' if count_braces => {
+                if *braces > 0 {
+                    *braces -= 1;
+                } else {
+                    unmatched_brace = true;
+                }
+            }
+            '(' | '[' if count_brackets => *brackets += 1,
+            ')' | ']' if count_brackets && *brackets > 0 => {
+                *brackets -= 1;
+            }
+            _ => {}
+        }
+        lowest = min(lowest, *braces + *brackets + *other);
     }
-    let mut diff = get_diff(
-        line,
-        pattern,
-        lists_begin,
-        lists_end,
-        no_indent_envs_begin,
-        no_indent_envs_end,
-    );
-    let mut back =
-        get_back(line, pattern, state, lists_end, no_indent_envs_end);
-    count_delims(line, args, &mut count, envs);
-    diff -= count.diff;
-    back += count.back;
-    let visual = actual - back;
-    actual += diff;
-    Indent {
-        actual,
-        visual,
-        soft: count.soft,
-        depth: count.depth,
-    }
+
+    let end_total = *braces + *brackets + *other;
+    (
+        end_total - start_total,
+        start_total - lowest,
+        unmatched_brace,
+    )
 }
 
 /// Calculates the indent for `line` based on its contents.
@@ -424,34 +402,90 @@ pub fn calculate_indent(
     no_indent_envs_begin: &[String],
     no_indent_envs_end: &[String],
 ) -> Indent {
-    // Calculate the new indent by first removing the comment from the line
-    // (if there is one) to ignore diffs from characters in there.
-    let comment_index = find_comment_index(line, pattern);
-    let line_strip = remove_comment(line, comment_index);
-    let mut envs = std::mem::take(&mut state.envs);
-    let mut indent = get_indent(
-        line_strip,
-        &state.indent,
-        pattern,
+    calculate_line_indent(
+        &Line::new(line, pattern),
         state,
+        logs,
+        file,
         args,
-        &mut envs,
-        lists_begin,
-        lists_end,
-        no_indent_envs_begin,
-        no_indent_envs_end,
-    );
-    state.envs = envs;
+        pattern,
+        &IndentEnvironments {
+            lists: EnvironmentMatcher::from_markers(lists_begin, lists_end),
+            no_indent: EnvironmentMatcher::from_markers(
+                no_indent_envs_begin,
+                no_indent_envs_end,
+            ),
+        },
+    )
+}
+
+pub(crate) fn calculate_line_indent(
+    line: &Line<'_>,
+    state: &mut State,
+    logs: &mut Vec<Log>,
+    file: &Path,
+    args: &Args,
+    pattern: &Pattern,
+    environments: &IndentEnvironments<impl AsRef<[String]>>,
+) -> Indent {
+    let masked = line.masked();
+    let code = &masked[..line.code_len()];
+    let section_indent = if args.indent_sections {
+        state.sections.update(code, pattern, state.brace_depth)
+    } else {
+        0
+    };
+    // Soft delimiters left open do not carry past a blank line.
+    let mut soft_reset: i16 = 0;
+    if line.text.trim().is_empty() {
+        if args.soft_delims.contains(&'{') {
+            soft_reset += state.brace_depth;
+            state.brace_depth = 0;
+            for m in &mut state.envs {
+                m.brace_depth = 0;
+            }
+        }
+        if args.soft_delims.contains(&'(') {
+            soft_reset += state.bracket_depth;
+            state.bracket_depth = 0;
+            for m in &mut state.envs {
+                m.bracket_depth = 0;
+            }
+        }
+    }
+    let previous = state.indent.actual - soft_reset;
+    let (change, dedent) =
+        environment_indent(code, pattern, previous, environments);
+    let (delimiter_change, delimiter_dedent, unmatched_brace) =
+        get_diff_back_delim(
+            code,
+            args,
+            &mut state.brace_depth,
+            &mut state.bracket_depth,
+            &mut state.other_depth,
+            &mut state.envs,
+        );
+    if unmatched_brace {
+        state.log_line(
+            logs,
+            Level::Warn,
+            file,
+            line.text,
+            "Unmatched closing brace.",
+        );
+    }
+    let mut indent = Indent {
+        actual: previous + (change + delimiter_change),
+        visual: previous - (dedent + delimiter_dedent),
+    };
 
     // Record the indent to the logs.
     if args.verbosity == LevelFilter::Trace {
-        record_line_log(
+        state.log_line(
             logs,
             Level::Trace,
             file,
-            state.linum_new,
-            state.linum_old,
-            line,
+            line.text,
             &format!(
                 "Indent: actual = {}, visual = {}:",
                 indent.actual, indent.visual
@@ -472,25 +506,66 @@ pub fn calculate_indent(
     // However, we can't negatively indent a line.
     // So we log the negative indent and reset the values to 0.
     if (indent.visual < 0) || (indent.actual < 0) {
-        record_line_log(
+        state.log_line(
             logs,
             Level::Warn,
             file,
-            state.linum_new,
-            state.linum_old,
-            line,
+            line.text,
             "Indent is negative.",
         );
         indent.actual = indent.actual.max(0);
         indent.visual = indent.visual.max(0);
 
-        // If this is the first negatively indented line, record in the state
-        if state.linum_first_negative_indent.is_none() {
-            state.linum_first_negative_indent = Some(state.linum_new);
+        state
+            .linum_first_negative_indent
+            .get_or_insert(state.linum_new);
+    }
+
+    // Sections only change the indent of this line, not the saved state.
+    indent.visual = indent.visual.saturating_add(section_indent);
+
+    indent
+}
+
+/// A finished line and the indentation to write before its text.
+pub(crate) struct OutputLine<'a> {
+    text: &'a str,
+    indent_chars: usize,
+}
+
+impl<'a> OutputLine<'a> {
+    pub(crate) const fn unchanged(text: &'a str) -> Self {
+        Self {
+            text,
+            indent_chars: 0,
         }
     }
 
-    indent
+    /// Use `trimmed` from the width check to decide whether to replace the indent.
+    pub(crate) fn indented(
+        text: &'a str,
+        trimmed: &'a str,
+        indent_chars: usize,
+    ) -> Self {
+        if trimmed.is_empty() {
+            return Self::unchanged(trimmed);
+        }
+
+        let leading = &text[..text.len() - trimmed.len()];
+        if leading.chars().count() == indent_chars {
+            Self::unchanged(text)
+        } else {
+            Self {
+                text: trimmed,
+                indent_chars,
+            }
+        }
+    }
+
+    pub(crate) fn write_to(self, output: &mut String, indent_char: char) {
+        output.extend(std::iter::repeat_n(indent_char, self.indent_chars));
+        output.push_str(self.text);
+    }
 }
 
 /// Apply the given indentation to a line
@@ -501,27 +576,15 @@ pub fn apply_indent(
     args: &Args,
     indent_char: &str,
 ) -> String {
-    let first_non_whitespace = line.chars().position(|c| !c.is_whitespace());
+    #[allow(clippy::cast_sign_loss)]
+    let indent_chars = indent.visual as usize * usize::from(args.tabsize);
+    let line = OutputLine::indented(line, line.trim_start(), indent_chars);
 
-    // If line is blank, return an empty line
-    if first_non_whitespace.is_none() {
-        return String::new();
-    }
-
-    // If line is correctly indented, return it directly
-    let n_indent_chars = indent.width(args.tabsize);
-    if first_non_whitespace == Some(n_indent_chars) {
-        return line.into();
-    }
-
-    // Otherwise, allocate enough memory to fit line with the added
-    // indentation and insert the appropriate string slices
-    let trimmed_line = line.trim_start();
     let mut new_line =
-        String::with_capacity(trimmed_line.len() + n_indent_chars);
-    for idx in 0..n_indent_chars {
+        String::with_capacity(line.text.len() + line.indent_chars);
+    for idx in 0..line.indent_chars {
         new_line.insert_str(idx, indent_char);
     }
-    new_line.insert_str(n_indent_chars, trimmed_line);
+    new_line.insert_str(line.indent_chars, line.text);
     new_line
 }

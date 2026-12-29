@@ -1,6 +1,11 @@
-default: test doc clippy format shellcheck shellinstall wasm todo
+default: \
+  generate test doc clippy format \
+  shellcheck binary wasm perf todo
 
-all: default prof binary logo ctan perf latex
+all: \
+  generate test doc clippy format \
+  shellcheck binary wasm todo \
+  prof callgrind logo ctan perfcomp latex
 
 alias b := build
 alias d := doc
@@ -13,19 +18,31 @@ build:
   @cargo build -r
 
 test:
-  @cargo test --no-fail-fast
+  @cargo test --no-fail-fast --lib
 
 doc:
   @cargo doc
 
-shellinstall:
-  @cargo build -r --features shellinstall
+generate:
+  @cargo build -r
+  @target/release/tex-fmt --completion bash > completion/tex-fmt.bash
+  @target/release/tex-fmt --completion zsh > completion/_tex-fmt
+  @target/release/tex-fmt --completion fish > completion/tex-fmt.fish
+  @target/release/tex-fmt --completion elvish > completion/tex-fmt.elv
+  @target/release/tex-fmt --completion powershell > completion/_tex-fmt.ps1
+  @target/release/tex-fmt --man > man/tex-fmt.1
 
-testignored:
-  @cargo test -- --ignored
+release-prep version:
+  @bash extra/release.sh prep {{version}}
+
+release-publish:
+  @bash extra/release.sh release
+
+release-ctan:
+  @bash extra/release.sh ctan
 
 clippy:
-  @cargo clippy -r && cargo shear
+  @cargo clippy -r --all-targets && cargo shear
 
 format:
   @cargo fmt
@@ -44,8 +61,14 @@ wasm:
 perf:
   @cd extra && bash perf.sh
 
+perfcomp:
+  @cd extra && bash perfcomp.sh
+
 prof:
   @cd extra && bash prof.sh
+
+callgrind:
+  @cd extra && bash callgrind.sh
 
 binary:
   @cd extra && bash binary.sh
@@ -77,7 +100,6 @@ logo:
   @cd extra && python logo.py
   @cd extra && magick -background none logo.svg -resize 5000x5000 logo.png
   @cd extra && python card.py
-  @cd extra && magick -background none card.svg -resize 1280x640\! card.png
   @cd extra && inkscape -w 2560 -h 1280 card.svg -o card.png
   @cd extra && rm -f logo.png card.svg
 
@@ -86,6 +108,7 @@ clean:
   @rm -fv result
   @rm -fv extra/perf.data extra/perf.data.old
   @rm -fv extra/flamegraph.svg extra/card.png
+  @rm -fv extra/profile.txt extra/callgrind.out extra/callgrind.txt
   @rm -fv extra/hyperfine-*.csv
   @rm -rfv web/pkg/
   @rm -rfv ctan/latex-formatter/

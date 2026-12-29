@@ -1,9 +1,9 @@
 \documentclass{article}
 \usepackage{multicol}
 \usepackage{float}
-\usepackage[a4paper,margin=1.2in]{geometry}
+\usepackage[a4paper,margin=1.0in]{geometry}
 
-\title{The latex-formatter CTAN package \\ v0.5.7}
+\title{The latex-formatter CTAN package \\ v0.6.0}
 \author{William G.\ Underwood}
 
 \begin{document}
@@ -98,6 +98,8 @@ tex-fmt --fail-on-change file.tex  # format file.tex and return exit-code 1
                                    # if overwritten
 tex-fmt --nowrap file.tex          # do not wrap long lines
 tex-fmt --format-tables file.tex   # format tables (align ampersands)
+tex-fmt --format-math file.tex     # format mathematics (align ampersands)
+tex-fmt --indent-sections file.tex # indent the contents of sections
 tex-fmt --stdin                    # read from stdin and print to stdout
 tex-fmt --help                     # view help information
 \end{verbatim}
@@ -157,8 +159,9 @@ and \texttt{\% tex-fmt: on}.
 Verbatim environments including
 \texttt{verbatim},
 \texttt{Verbatim},
-\texttt{lstlisting}
-and \texttt{minted} are automatically skipped.
+\texttt{lstlisting},
+\texttt{minted}
+and \texttt{filecontents} are automatically skipped.
 
 \begin{verbatim}
 \documentclass{article}
@@ -218,6 +221,8 @@ The following arguments can be passed on the command line.
       \hline
       \texttt{--check}              & \texttt{-c}  &         & Check
       formatting, do not modify files \\
+      \texttt{--diff}               &       &         & Show diff
+      of changes, do not modify files \\
       \texttt{--print}              & \texttt{-p}  &         & Print
       to stdout, do not modify files \\
       \texttt{--fail-on-change}     & \texttt{-f}  &         & Fail
@@ -233,6 +238,9 @@ The following arguments can be passed on the command line.
       \texttt{--usetabs}            &       &         & Use tabs
       instead of spaces for indentation \\
       \texttt{--format-tables}      &       &         & Format tables \\
+      \texttt{--format-math}        &       &         & Format mathematics \\
+      \texttt{--indent-sections}    &       &         & Indent the
+      contents of sections \\
       \texttt{--stdin}              & \texttt{-s}  &         &
       Process stdin as a single file, output to stdout \\
       \texttt{--config <PATH>}      &       &         & Path to config file \\
@@ -271,6 +279,8 @@ The first example in each row is the default value.
       \hline
       \texttt{check}          & bool     & \texttt{false}
       & Check formatting, do not modify files \\
+      \texttt{diff}           & bool     & \texttt{false}
+      & Show diff of changes, do not modify files \\
       \texttt{print}          & bool     & \texttt{false}
       & Print to stdout, do not modify files \\
       \texttt{fail-on-change} & bool     & \texttt{false}
@@ -287,6 +297,10 @@ The first example in each row is the default value.
       \texttt{"tab"}     & Character to use for indentation \\
       \texttt{format-tables}  & bool     & \texttt{false}
       & Format tables \\
+      \texttt{format-math}    & bool     & \texttt{false}
+      & Format mathematics \\
+      \texttt{indent-sections} & bool    & \texttt{false}
+      & Indent the contents of sections \\
       \texttt{stdin}          & bool     & \texttt{false}
       & Process stdin as a single file, \\
       & & & output to stdout \\
@@ -297,6 +311,10 @@ The first example in each row is the default value.
       \texttt{["myverbatim"]} & Extra verbatim environments \\
       \texttt{no-indent-envs} & arr[str] & \texttt{[]},
       \texttt{["mydocument"]} & Environments which are not indented \\
+      \texttt{tables}         & arr[str] & \texttt{[]},
+      \texttt{["mytabular"]}  & Extra table environments \\
+      \texttt{math}           & arr[str] & \texttt{[]},
+      \texttt{["myalign"]}    & Extra math environments \\
       \texttt{wrap-chars}     & arr[str] & \texttt{[]},
       \texttt{[","]}         & Characters after which lines \\
                              & & & may be wrapped \\

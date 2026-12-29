@@ -1,5 +1,23 @@
 \begin{document}
 
+A table after a table opener in a literal
+
+See \verb|\begin{tabular}| here.
+\begin{tabular}{ll}
+a & b \\
+longer & c \\
+\end{tabular}
+
+A table after a table opener in a verbatim environment
+
+\begin{verbatim}
+\begin{tabular}{ll}
+\end{verbatim}
+\begin{tabular}{ll}
+a & b \\
+longer & c \\
+\end{tabular}
+
 Some text before the table
 
 \begin{tabular}
@@ -68,5 +86,52 @@ From issue 147
 \begin{tabular}{cc}
   \textbf{A} & B \\ C & D
 \end{tabular}
+
+Escaped ampersands stay inside their cells.
+
+\begin{tabular}{lll}
+  A \& B & C & D \\
+  Long title & EE & F \\
+\end{tabular}
+
+A table with non-utf-8 encoding
+
+\begin{center}
+\begin{tabular}{lr}
+german & english \\hline
+rot & red \\
+grün & green \\
+gelb & yellow \\
+türkis & torquoise \\
+\end{tabular}
+\end{center}
+
+A table inside a verbatim environment
+
+\begin{verbatim}
+\begin{tabular}{ll}
+a      &    b \\
+longer & c \\
+\end{tabular}
+\end{verbatim}
+
+A table with an ignored row
+
+\begin{tabular}{ll}
+a & b \\
+% tex-fmt: off
+longer   &   c \\
+% tex-fmt: on
+d & e \\
+\end{tabular}
+
+A table inside an ignored block
+
+% tex-fmt: off
+\begin{tabular}{ll}
+a   &   b \\
+longer & c \\
+\end{tabular}
+% tex-fmt: on
 
 \end{document}

@@ -1,28 +1,96 @@
 //! Core methodology for formatting a file
 
 use crate::args::{Args, TabChar};
-use crate::ignore::{get_ignore, Ignore};
-use crate::indent::{apply_indent, calculate_indent, EnvMark, Indent};
-use crate::logging::{record_file_log, Log};
+use crate::comments::{is_literal_command, Line, Source};
+use crate::environment::EnvironmentMatcher;
+use crate::ignore::{get_ignore, ignore_marker, Ignore, IGNORE_MARKER};
+use crate::indent::{
+    calculate_line_indent, EnvMark, Indent, IndentEnvironments, OutputLine,
+    Sections,
+};
+use crate::logging::{record_file_log, record_line_log, Log};
 use crate::read::{read, read_stdin};
-use crate::regexes::{ENV_BEGIN, ENV_END, ITEM, RE_SPLITTING};
+use crate::regexes::{ENV_BEGIN, ENV_END};
 use crate::subs;
-use crate::table::{format_tables, is_inside_table, Table};
-use crate::verbatim::{get_verbatim, verb_spans, Verbatim};
-use crate::wrap::{apply_wrap, needs_wrap};
+use crate::table::{format_tables, is_inside_table, LineMask, Table};
+use crate::verbatim::{get_line_verbatim, Verbatim};
+use crate::wrap::{needs_wrap, wrap_line};
 use crate::write::process_output;
 use crate::LINE_END;
+use log::Level;
 use log::Level::{Info, Warn};
+use std::borrow::Cow;
 use std::iter::zip;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+/// A slice of the cleaned source waiting to be formatted.
+struct PendingLine<'a> {
+    linum_old: usize,
+    source: &'a str,
+    prefix: &'static str,
+    protected: Option<&'a str>,
+    /// Patterns found while splitting the source into lines
+    pattern: Option<Pattern>,
+}
+
+impl<'a> PendingLine<'a> {
+    fn text(&self) -> Cow<'a, str> {
+        if self.prefix.is_empty() {
+            Cow::Borrowed(self.source)
+        } else {
+            Cow::Owned([self.prefix, self.source].concat())
+        }
+    }
+
+    /// Take a byte range relative to the line including its generated prefix.
+    fn slice(&self, range: Range<usize>) -> Self {
+        let prefix_len = self.prefix.len();
+        let prefix_start = range.start.min(prefix_len);
+        let prefix_end = range.end.min(prefix_len);
+        let source_start = range.start.saturating_sub(prefix_len);
+        let source_end = range.end.saturating_sub(prefix_len);
+        Self {
+            linum_old: self.linum_old,
+            source: &self.source[source_start..source_end],
+            prefix: &self.prefix[prefix_start..prefix_end],
+            protected: None,
+            pattern: None,
+        }
+    }
+}
+
 /// Central function to format a file
+///
+/// The output uses the line endings of the input, as determined by its first
+/// line break: CRLF if that is preceded by a carriage return, LF otherwise.
 ///
 /// # Panics
 ///
 /// This function panics upon an unrecoverable formatting error
-#[allow(clippy::too_many_lines)]
 pub fn format_file(
+    old_text: &str,
+    file: &Path,
+    args: &Args,
+    logs: &mut Vec<Log>,
+) -> String {
+    if uses_crlf(old_text) {
+        let old_text = old_text.replace("\r\n", LINE_END);
+        format_text(&old_text, file, args, logs).replace(LINE_END, "\r\n")
+    } else {
+        format_text(old_text, file, args, logs)
+    }
+}
+
+/// Whether the first line break in the text is CRLF
+fn uses_crlf(text: &str) -> bool {
+    memchr::memchr(b'\n', text.as_bytes())
+        .is_some_and(|i| i > 0 && text.as_bytes()[i - 1] == b'\r')
+}
+
+/// Format text with LF line endings
+#[allow(clippy::too_many_lines)]
+fn format_text(
     old_text: &str,
     file: &Path,
     args: &Args,
@@ -30,135 +98,191 @@ pub fn format_file(
 ) -> String {
     record_file_log(logs, Info, file, "Formatting started.");
 
-    // Clean the source file and zip its lines with line numbers
-    let old_text = clean_text(old_text, args);
-    let mut old_lines = zip(1.., old_text.lines());
+    let verbatim_envs = EnvironmentMatcher::new(&args.verbatims);
+    let aligned_envs = aligned_envs(args);
+    let (old_text, protected) = clean_source(old_text, args, &verbatim_envs);
+    let mut protected = protected.iter().peekable();
+    let mut old_lines = zip(1.., lines_with_patterns(&old_text)).map(
+        |(linum_old, (line, pattern))| {
+            let mask = (|| {
+                protected.peek()?;
+                let offset = line.as_ptr().addr() - old_text.as_ptr().addr();
+                while protected.peek().is_some_and(|(start, masked)| {
+                    start + masked.len() <= offset
+                }) {
+                    protected.next();
+                }
+                let (start, masked) = protected.peek()?;
+                let start = offset.checked_sub(*start)?;
+                Some(&masked[start..start + line.len()])
+            })();
+            PendingLine {
+                linum_old,
+                source: line,
+                prefix: "",
+                protected: mask,
+                pattern: Some(pattern),
+            }
+        },
+    );
 
     // Initialise
     let mut state = State::new();
-    let mut queue: Vec<(usize, String)> = vec![];
+    let mut queue: Vec<PendingLine<'_>> = vec![];
     let mut new_text = String::with_capacity(2 * old_text.len());
-    // Whether each line of new_text is verbatim or ignored
-    let mut protected: Vec<bool> = vec![];
+    let mut protected_output = Vec::new();
+    // Masks for the output lines that are verbatim, ignored or contain
+    // literals, so that table formatting need not find them again
+    let mut masks: Vec<(usize, LineMask)> = Vec::new();
 
     // Select the character used for indentation.
     let indent_char = match args.tabchar {
-        TabChar::Tab => "\t",
-        TabChar::Space => " ",
+        TabChar::Tab => '\t',
+        TabChar::Space => ' ',
     };
+    let indent_unit: String =
+        std::iter::repeat_n(indent_char, args.tabsize.into()).collect();
 
-    // Get special environments
-    let lists_begin = get_begins(&args.lists);
-    let lists_end = get_ends(&args.lists);
-    let verbatims_begin = get_begins(&args.verbatims);
-    let verbatims_end = get_ends(&args.verbatims);
-    let no_indent_envs_begin = get_begins(&args.no_indent_envs);
-    let no_indent_envs_end = get_ends(&args.no_indent_envs);
+    let indent_envs =
+        IndentEnvironments::new(&args.lists, &args.no_indent_envs);
 
-    loop {
-        if let Some((linum_old, mut line)) = queue.pop() {
-            // Read the patterns present on this line.
-            let pattern = Pattern::new(&line);
+    while let Some(pending) = queue.pop().or_else(|| old_lines.next()) {
+        let text = pending.text();
+        let text = text.as_ref();
+        let syntax = pending.protected.unwrap_or(text);
+        let pattern = match &pending.pattern {
+            Some(pattern) if pending.protected.is_none() => pattern.clone(),
+            _ => Pattern::new(syntax),
+        };
+        let mut line = if state.verbatim.actual > 0 {
+            Line::plain(text)
+        } else {
+            Line::new(syntax, &pattern)
+        };
 
-            // Temporary state for working on this line.
-            let mut temp_state = state.clone();
+        let mut temp_state = state.clone();
+        temp_state.linum_old = pending.linum_old;
 
-            // Update the state with the line number from the queue.
-            temp_state.linum_old = linum_old;
-
-            // If the line should not be ignored...
-            let ignored = set_ignore_and_report(
+        let ignored = set_ignore_and_report(
+            line.masked(),
+            &mut temp_state,
+            logs,
+            file,
+            &pattern,
+            &verbatim_envs,
+            &aligned_envs,
+        );
+        let output = if ignored || line.incomplete {
+            OutputLine::unchanged(text)
+        } else if pending.protected.is_some() {
+            calculate_line_indent(
                 &line,
                 &mut temp_state,
                 logs,
                 file,
+                args,
                 &pattern,
-                &verbatims_begin,
-                &verbatims_end,
+                &indent_envs,
             );
-            if !ignored {
-                // Check if the line should be split because of a pattern
-                // that should begin on a new line.
-                if subs::needs_split(&line, &pattern) {
-                    // Split the line into two...
-                    let (this_line, next_line) =
-                        subs::split_line(&line, &temp_state, file, args, logs);
-                    // ... and queue the second part for formatting.
-                    queue.push((linum_old, next_line.to_string()));
-                    line = this_line.to_string();
-                } else if let Some(p) =
-                    subs::split_after_begin_point(&line, &pattern, args)
-                {
-                    // Put the text after \begin{env} on its own line
-                    queue.push((linum_old, line[p..].trim_start().to_string()));
-                    line = line[..p].to_string();
-                }
+            OutputLine::unchanged(text)
+        } else {
+            // Keep the end offset relative to the queued line after splitting.
+            let mut line_end = text.len();
 
-                // Calculate the indent based on the current state
-                // and the patterns in the line.
-                let indent = calculate_indent(
-                    &line,
-                    &mut temp_state,
-                    logs,
+            if let Some([before, after]) =
+                subs::find_line_split(&line, &pattern)
+            {
+                subs::log_split(
+                    &text[before.start..after.end],
+                    &temp_state,
                     file,
                     args,
-                    &pattern,
-                    &lists_begin,
-                    &lists_end,
-                    &no_indent_envs_begin,
-                    &no_indent_envs_end,
+                    logs,
                 );
-
-                let indent_length = indent.width(args.tabsize);
-
-                // Wrap the line before applying the indent, and loop back
-                // if the line needed wrapping.
-                if needs_wrap(
-                    line.trim_start(),
-                    indent_length,
-                    args,
-                    &temp_state,
-                ) {
-                    let wrapped_lines = apply_wrap(
-                        line.trim_start(),
-                        indent_length,
-                        &temp_state,
-                        file,
-                        args,
-                        logs,
-                        &pattern,
-                    );
-                    if let Some([this_line, next_line_start, next_line]) =
-                        wrapped_lines
-                    {
-                        queue.push((
-                            linum_old,
-                            [next_line_start, next_line].concat(),
-                        ));
-                        queue.push((linum_old, this_line.to_string()));
-                        continue;
-                    }
-                }
-
-                // Lastly, apply the indent if the line didn't need wrapping.
-                line = apply_indent(&line, &indent, args, indent_char);
+                queue.push(pending.slice(after));
+                line_end = before.end;
+                line = line.slice(before);
+            } else if let Some([before, after]) =
+                subs::find_split_after_begin(&line, &pattern, args)
+            {
+                queue.push(pending.slice(after));
+                line_end = before.end;
+                line = line.slice(before);
             }
 
-            // Add line to new text
-            state = temp_state;
-            new_text.push_str(&line);
-            new_text.push_str(LINE_END);
-            protected.push(ignored);
-            state.linum_new += 1;
-        } else if let Some((linum_old, line)) = old_lines.next() {
-            queue.push((linum_old, line.to_string()));
-        } else {
-            break;
+            let indent = calculate_line_indent(
+                &line,
+                &mut temp_state,
+                logs,
+                file,
+                args,
+                &pattern,
+                &indent_envs,
+            );
+
+            let indent_length = usize::try_from(indent.visual)
+                .expect("Visual indent is non-negative.")
+                * usize::from(args.tabsize);
+
+            // Wrap the line before applying the indent, and loop back
+            // if the line needed wrapping.
+            let trimmed = line.text.trim_start();
+            if needs_wrap(trimmed, indent_length, args, &temp_state) {
+                let trim_start = line.text.len() - trimmed.len();
+                if let Some((offset, prefix)) = wrap_line(
+                    &line,
+                    trim_start,
+                    indent_length,
+                    &temp_state,
+                    file,
+                    args,
+                    logs,
+                ) {
+                    let start = line_end - trimmed.len();
+                    let split_at = start + offset;
+                    queue.push(PendingLine {
+                        prefix,
+                        ..pending.slice(split_at..line_end)
+                    });
+                    queue.push(pending.slice(start..split_at));
+                    continue;
+                }
+            }
+
+            OutputLine::indented(line.text, trimmed, indent_length)
+        };
+
+        let start = new_text.len();
+        output.write_to(&mut new_text, indent_char);
+        new_text.push_str(LINE_END);
+        if pending.protected.is_some() {
+            protected_output.push(start..new_text.len());
         }
+        if !aligned_envs.is_empty() {
+            let mask = if ignored {
+                Some(LineMask::Raw)
+            } else if let Some(protected) = pending.protected {
+                Some(LineMask::Text(protected.into()))
+            } else if line.literals.is_empty() {
+                None
+            } else {
+                // The written line ends with the trimmed text, after any new
+                // indentation.
+                let written = &new_text[start..new_text.len() - LINE_END.len()];
+                let content = line.text.trim_start().len();
+                let indent = &written[..written.len() - content];
+                let masked = &line.masked()[line.text.len() - content..];
+                Some(LineMask::Text(indent.to_owned() + masked))
+            };
+            if let Some(mask) = mask {
+                masks.push((state.linum_new - 1, mask));
+            }
+        }
+        state = temp_state;
+        state.linum_new += 1;
     }
 
-    // Warn about indents not returning to zero
-    if !indents_return_to_zero(&state) {
+    if state.indent.actual != 0 {
         let msg = format!(
             "Indent does not return to zero. Last non-indented line is line {}",
             state.linum_last_zero_indent
@@ -174,23 +298,41 @@ pub fn format_file(
         record_file_log(logs, Warn, file, &msg);
     }
 
-    // Format tables
-    if args.format_tables {
-        new_text = format_tables(&new_text, &protected);
+    if protected_output.is_empty() {
+        if !aligned_envs.is_empty() {
+            new_text =
+                format_tables(&new_text, &aligned_envs, &indent_unit, &masks);
+        }
+        if let Cow::Owned(trimmed) = subs::strip_trailing_spaces(&new_text) {
+            new_text = trimmed;
+        }
+        new_text.truncate(new_text.trim_end().len());
+        new_text.push_str(LINE_END);
+    } else {
+        new_text = clean_output(&new_text, &protected_output);
+        if !aligned_envs.is_empty() {
+            new_text = subs::remove_trailing_blank_lines(&format_tables(
+                &new_text,
+                &aligned_envs,
+                &indent_unit,
+                &masks,
+            ));
+        }
     }
-
-    new_text = subs::remove_trailing_spaces(&new_text);
-    new_text = subs::remove_trailing_blank_lines(&new_text);
     record_file_log(logs, Info, file, "Formatting complete.");
     new_text
 }
 
-fn get_begins(v: &[String]) -> Vec<String> {
-    v.iter().map(|l| format!("\\begin{{{l}}}")).collect()
-}
-
-fn get_ends(v: &[String]) -> Vec<String> {
-    v.iter().map(|l| format!("\\end{{{l}}}")).collect()
+/// The table and math environments whose ampersands should be aligned
+fn aligned_envs(args: &Args) -> Vec<String> {
+    let mut envs = vec![];
+    if args.format_tables {
+        envs.extend_from_slice(&args.tables);
+    }
+    if args.format_math {
+        envs.extend_from_slice(&args.math);
+    }
+    envs
 }
 
 /// Sets the `ignore`, `verbatim` and `table` flags in the given [State] based
@@ -201,37 +343,128 @@ fn set_ignore_and_report(
     logs: &mut Vec<Log>,
     file: &Path,
     pattern: &Pattern,
-    verbatims_begin: &[String],
-    verbatims_end: &[String],
+    verbatim_envs: &EnvironmentMatcher<Vec<String>>,
+    tables: &[String],
 ) -> bool {
     temp_state.ignore = get_ignore(line, temp_state, logs, file, true);
-    temp_state.verbatim = get_verbatim(
+    temp_state.verbatim = get_line_verbatim(
         line,
         temp_state,
         logs,
         file,
         true,
         pattern,
-        verbatims_begin,
-        verbatims_end,
+        verbatim_envs,
     );
-    temp_state.table = is_inside_table(line, temp_state, pattern);
+    temp_state.table = is_inside_table(line, temp_state, pattern, tables);
 
     temp_state.verbatim.visual || temp_state.ignore.visual
 }
 
 /// Cleans the given text by removing extra line breaks and trailing spaces,
 /// and also tabs if they shouldn't be used.
-fn clean_text(text: &str, args: &Args) -> String {
-    let mut text = subs::remove_extra_newlines(text);
+fn clean_text<'a>(text: &'a str, args: &Args) -> Cow<'a, str> {
+    let mut text = subs::collapse_newlines(text);
 
-    if args.tabchar != TabChar::Tab {
-        text = subs::remove_tabs(&text, args);
+    if args.tabchar != TabChar::Tab && text.contains('\t') {
+        text = Cow::Owned(subs::remove_tabs_outside_literals(&text, args));
     }
 
-    text = subs::remove_trailing_spaces(&text);
-
+    if let Cow::Owned(trimmed) = subs::strip_trailing_spaces(&text) {
+        return Cow::Owned(trimmed);
+    }
     text
+}
+
+/// Keep physical lines occupied by a multiline or unfinished inline literal,
+/// or by the contents of a verbatim environment or ignore block.
+fn clean_source<'a>(
+    text: &'a str,
+    args: &Args,
+    verbatims: &EnvironmentMatcher<Vec<String>>,
+) -> (Cow<'a, str>, Vec<(usize, String)>) {
+    let bytes = text.as_bytes();
+    let relevant = memchr::memchr_iter(b'\\', bytes).any(|index| {
+        let rest = &bytes[index + 1..];
+        is_literal_command(rest)
+            || rest.starts_with(b"begin{")
+                && verbatims.begins_at(&text[index..])
+    });
+    if !relevant && !text.contains(IGNORE_MARKER) {
+        return (clean_text(text, args), Vec::new());
+    }
+    // Ranges of the source to keep unchanged, with any literal masks
+    let mut kept: Vec<(Range<usize>, Option<String>)> = Vec::new();
+    let mut source = Source::new(text);
+    let mut verbatim_depth = 0usize;
+    let mut ignore = false;
+    let mut raw_start = 0;
+    while let Some((line, protect)) =
+        source.next_relevant(verbatim_depth == 0 && !ignore)
+    {
+        let start = line.text.as_ptr().addr() - text.as_ptr().addr();
+        let end = start + line.text.len();
+        let raw_before = verbatim_depth > 0 || ignore;
+        for markers in line.masked().lines() {
+            ignore = ignore_marker(markers).unwrap_or(ignore);
+            if markers.contains(ENV_BEGIN) && verbatims.begins_on(markers) {
+                verbatim_depth += 1;
+            } else if verbatim_depth > 0
+                && markers.contains(ENV_END)
+                && verbatims.ends_on(markers)
+            {
+                verbatim_depth -= 1;
+            }
+        }
+        let raw_after = verbatim_depth > 0 || ignore;
+        if !raw_before && raw_after {
+            raw_start = end;
+        } else if raw_before && !raw_after {
+            kept.push((raw_start..start, None));
+        }
+        if protect {
+            kept.push((start..end, Some(line.masked().to_owned())));
+        }
+    }
+    if verbatim_depth > 0 || ignore {
+        // Keep an unfinished block up to its last nonblank line.
+        let end = text.trim_end().len();
+        let end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
+        kept.push((raw_start..end, None));
+    }
+    kept.retain(|(range, _)| !range.is_empty());
+    if kept.is_empty() {
+        return (clean_text(text, args), Vec::new());
+    }
+    let mut protected = Vec::with_capacity(kept.len());
+    let mut output = String::with_capacity(text.len());
+    let mut plain_start = 0;
+    for (range, mask) in kept {
+        output.push_str(&clean_text(&text[plain_start..range.start], args));
+        let contents = &text[range.clone()];
+        protected.push((output.len(), mask.unwrap_or_else(|| contents.into())));
+        output.push_str(contents);
+        plain_start = range.end;
+    }
+    output.push_str(&clean_text(&text[plain_start..], args));
+    (Cow::Owned(output), protected)
+}
+
+fn clean_output(text: &str, protected: &[Range<usize>]) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut start = 0;
+    for span in protected {
+        output.push_str(&subs::strip_trailing_spaces(&text[start..span.start]));
+        output.push_str(&text[span.clone()]);
+        start = span.end;
+    }
+    let tail = &text[start..];
+    if !tail.trim_end().is_empty() {
+        output.push_str(&subs::remove_trailing_blank_lines(
+            &subs::strip_trailing_spaces(tail),
+        ));
+    }
+    output
 }
 
 /// Information on the current state during formatting
@@ -253,8 +486,16 @@ pub struct State {
     pub linum_first_negative_indent: Option<usize>,
     /// Table status of the current line
     pub table: Table,
+    /// Number of open braces
+    pub brace_depth: i16,
+    /// Number of open brackets and parentheses
+    pub bracket_depth: i16,
+    /// Number of open `\left` and command-block delimiters
+    pub other_depth: i16,
     /// Environments begun but not yet ended, for delimiter counting
     pub envs: Vec<EnvMark>,
+    /// Open sectioning commands
+    pub sections: Sections,
 }
 
 impl State {
@@ -270,8 +511,31 @@ impl State {
             linum_last_zero_indent: 1,
             linum_first_negative_indent: None,
             table: Table::new(),
+            brace_depth: 0,
+            bracket_depth: 0,
+            other_depth: 0,
             envs: Vec::new(),
+            sections: Sections::new(),
         }
+    }
+
+    pub(crate) fn log_line(
+        &self,
+        logs: &mut Vec<Log>,
+        level: Level,
+        file: &Path,
+        line: &str,
+        message: &str,
+    ) {
+        record_line_log(
+            logs,
+            level,
+            file,
+            self.linum_new,
+            self.linum_old,
+            line,
+            message,
+        );
     }
 }
 
@@ -283,6 +547,7 @@ impl Default for State {
 
 /// Record whether a line contains certain patterns to avoid recomputing
 #[allow(clippy::struct_excessive_bools)]
+#[derive(Clone)]
 pub struct Pattern {
     /// Whether a begin environment pattern is present
     pub contains_env_begin: bool,
@@ -294,44 +559,144 @@ pub struct Pattern {
     pub contains_splitting: bool,
     /// Whether a comment is present
     pub contains_comment: bool,
-    /// Whether an inline verbatim command such as `\verb|...|` is present
+    /// Whether a verb environment is present
     pub contains_verb: bool,
+    /// Whether a `\left` or `\right` delimiter command may be present
+    pub contains_left_right: bool,
+    /// Whether a sectioning command may be present
+    pub contains_section: bool,
 }
 
 impl Pattern {
     /// Check if a string contains patterns
     #[must_use]
     pub fn new(s: &str) -> Self {
-        let contains_comment = s.contains('%');
-        let contains_verb = (s.contains("\\verb")
-            || s.contains("\\mintinline"))
-            && !verb_spans(s).is_empty();
-        // If splitting does not match, most patterns are not present
-        if RE_SPLITTING.is_match(s) {
-            Self {
-                contains_env_begin: s.contains(ENV_BEGIN),
-                contains_env_end: s.contains(ENV_END),
-                contains_item: s.contains(ITEM),
-                contains_splitting: true,
-                contains_comment,
-                contains_verb,
-            }
-        } else {
-            Self {
-                contains_env_begin: false,
-                contains_env_end: false,
-                contains_item: false,
-                contains_splitting: false,
-                contains_comment,
-                contains_verb,
+        let bytes = s.as_bytes();
+        let mut pattern = Self::empty();
+        // Find backslashes and percent signs in a single pass.
+        for index in memchr::memchr2_iter(b'\\', b'%', bytes) {
+            if bytes[index] == b'%' {
+                pattern.contains_comment = true;
+            } else {
+                pattern.add_command(&bytes[index + 1..]);
             }
         }
+        pattern.finish();
+        pattern
+    }
+
+    /// A pattern for a line containing nothing of interest
+    const fn empty() -> Self {
+        Self {
+            contains_env_begin: false,
+            contains_env_end: false,
+            contains_item: false,
+            contains_splitting: false,
+            contains_comment: false,
+            contains_verb: false,
+            contains_left_right: false,
+            contains_section: false,
+        }
+    }
+
+    /// Record the command following a backslash. The text may continue
+    /// past the end of the line, as no command check spans a line break.
+    fn add_command(&mut self, rest: &[u8]) {
+        match rest.first() {
+            // URL commands only count if a percent sign follows them.
+            Some(b'v' | b'V' | b'm' | b'l' | b'u' | b'n' | b'h')
+                if is_literal_command(rest) =>
+            {
+                self.contains_verb = true;
+            }
+            Some(b'i') if rest.starts_with(b"item") => {
+                self.contains_item = true;
+                self.contains_splitting |=
+                    rest.get(4).is_none_or(|byte| !byte.is_ascii_alphabetic());
+            }
+            Some(b'b') if rest.starts_with(b"begin{") => {
+                self.contains_splitting = true;
+                self.contains_env_begin = true;
+            }
+            Some(b'e') if rest.starts_with(b"end{") => {
+                self.contains_splitting = true;
+                self.contains_env_end = true;
+            }
+            Some(b'c' | b'p' | b's') => {
+                if let Some((_, after)) = section_command(rest) {
+                    match after.first() {
+                        Some(b'{') => {
+                            self.contains_splitting = true;
+                            self.contains_section = true;
+                        }
+                        Some(b'[') => self.contains_section = true,
+                        _ => {}
+                    }
+                }
+            }
+            Some(b'l') if rest.starts_with(b"left") => {
+                self.contains_left_right = true;
+            }
+            Some(b'r') if rest.starts_with(b"right") => {
+                self.contains_left_right = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Finish recording patterns, as items only matter when they split.
+    const fn finish(&mut self) {
+        self.contains_item &= self.contains_splitting;
     }
 }
 
-/// Ensure that the indentation returns to zero at the end of the file
-const fn indents_return_to_zero(state: &State) -> bool {
-    state.indent.actual == 0
+/// Split text into lines like [`str::lines`], finding the [Pattern] of each
+/// line in the same pass to avoid scanning it twice.
+fn lines_with_patterns(text: &str) -> impl Iterator<Item = (&str, Pattern)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        let mut pattern = Pattern::empty();
+        let (mut end, mut next) = (rest.len(), rest.len());
+        for index in memchr::memchr3_iter(b'\\', b'%', b'\n', bytes) {
+            match bytes[index] {
+                b'\n' => {
+                    (end, next) = (index, index + 1);
+                    break;
+                }
+                b'%' => pattern.contains_comment = true,
+                _ => pattern.add_command(&bytes[index + 1..]),
+            }
+        }
+        pattern.finish();
+        let line = &rest[..end];
+        rest = &rest[next..];
+        Some((line.strip_suffix('\r').unwrap_or(line), pattern))
+    })
+}
+
+/// Find the level of a sectioning command, from 0 for `\part` to 4 for
+/// `\subsubsection`, and the text after its name and any star.
+pub(crate) fn section_command(rest: &[u8]) -> Option<(usize, &[u8])> {
+    let (level, after) = if let Some(after) = rest.strip_prefix(b"part") {
+        (0, after)
+    } else if let Some(after) = rest.strip_prefix(b"chapter") {
+        (1, after)
+    } else {
+        let mut level = 2;
+        let mut name = rest;
+        for _ in 0..2 {
+            if let Some(rest) = name.strip_prefix(b"sub") {
+                level += 1;
+                name = rest;
+            }
+        }
+        (level, name.strip_prefix(b"section")?)
+    };
+    Some((level, after.strip_prefix(b"*").unwrap_or(after)))
 }
 
 /// Run tex-fmt with the provided arguments

@@ -1,12 +1,10 @@
 //! Read arguments from a config file
 
-use crate::args::{OptionArgs, TabChar};
+use crate::args::OptionArgs;
 use dirs::config_dir;
-use log::LevelFilter;
 use std::env::current_dir;
 use std::fs::{metadata, read_to_string};
 use std::path::PathBuf;
-use toml::{Table, Value};
 
 /// Config file name
 const CONFIG: &str = "tex-fmt.toml";
@@ -52,10 +50,7 @@ fn find_git_root() -> Option<PathBuf> {
     let mut current_dir = current_dir().ok()?;
     while depth < 100 {
         depth += 1;
-        if metadata(current_dir.join(".git"))
-            .map(|m| m.is_dir())
-            .unwrap_or(false)
-        {
+        if metadata(current_dir.join(".git")).is_ok_and(|m| m.is_dir()) {
             return Some(current_dir);
         }
         if !current_dir.pop() {
@@ -65,285 +60,49 @@ fn find_git_root() -> Option<PathBuf> {
     None
 }
 
+/// A config file path with a message describing why it could not be used
+pub type ConfigError = (PathBuf, String);
+
 /// Read content from a config file path
 ///
 /// # Errors
 ///
-/// Returns an error message if the config file path is not valid UTF-8,
-/// or if the config file exists but cannot be read.
+/// This function returns an error if the config file cannot be read.
 pub fn get_config(
     args: &OptionArgs,
-) -> Result<Option<(PathBuf, String, String)>, String> {
-    let Some(config_path) = resolve_config_path(args) else {
+) -> Result<Option<(PathBuf, String)>, ConfigError> {
+    let Some(path) = resolve_config_path(args) else {
         return Ok(None);
     };
-    let config_path_string = config_path
-        .clone()
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "config: file path is not valid UTF-8".to_string())?;
-    let config = read_to_string(&config_path).map_err(|e| {
-        format!("config: failed to read file at {config_path_string}: {e}")
-    })?;
-    Ok(Some((config_path, config_path_string, config)))
-}
-
-/// Get an array-of-strings field from a config table, erroring if the field
-/// exists but isn't an array, or if any of its entries isn't a string
-fn parse_array_string(
-    config: &Table,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    let Some(v) = config.get(name) else {
-        return Ok(vec![]);
-    };
-    let arr = v.as_array().ok_or_else(|| {
-        format!("{name}: expected an array, found {}", a_type(v))
-    })?;
-    arr.iter()
-        .map(|e| {
-            e.as_str().map(String::from).ok_or_else(|| {
-                format!(
-                    "{name}: expected an array of strings, found {} entry",
-                    a_type(e)
-                )
-            })
-        })
-        .collect()
-}
-
-/// Get an optional boolean field from a config table
-fn expect_bool(config: &Table, name: &str) -> Result<Option<bool>, String> {
-    config.get(name).map_or(Ok(None), |v| {
-        v.as_bool().map(Some).ok_or_else(|| {
-            format!("{name}: expected a boolean, found {}", a_type(v))
-        })
-    })
-}
-
-/// Get an optional string field from a config table
-fn expect_str<'a>(
-    config: &'a Table,
-    name: &str,
-) -> Result<Option<&'a str>, String> {
-    config.get(name).map_or(Ok(None), |v| {
-        v.as_str().map(Some).ok_or_else(|| {
-            format!("{name}: expected a string, found {}", a_type(v))
-        })
-    })
-}
-
-/// Get an optional integer field from a config table, converting it to `T`
-fn expect_integer<T: TryFrom<i64>>(
-    config: &Table,
-    name: &str,
-) -> Result<Option<T>, String> {
-    config.get(name).map_or(Ok(None), |v| {
-        let i = v.as_integer().ok_or_else(|| {
-            format!("{name}: expected an integer, found {}", a_type(v))
-        })?;
-        T::try_from(i)
-            .map(Some)
-            .map_err(|_| format!("{name}: integer {i} is out of range"))
-    })
-}
-
-fn string_to_char(name: &str, s: &str) -> Result<char, String> {
-    let mut chars = s.chars();
-    let c = chars
-        .next()
-        .ok_or_else(|| format!("{name}: entry is an empty string"))?;
-    if chars.next().is_some() {
-        return Err(format!("{name}: entry {s:?} has more than one character"));
+    match read_to_string(&path) {
+        Ok(config) => Ok(Some((path, config))),
+        Err(e) => Err((path, format!("Could not read config file: {e}"))),
     }
-    Ok(c)
-}
-
-/// The TOML type of a value with its indefinite article, as "an integer"
-fn a_type(v: &Value) -> String {
-    let t = v.type_str();
-    let article = if t.starts_with(['a', 'e', 'i', 'o', 'u']) {
-        "an"
-    } else {
-        "a"
-    };
-    format!("{article} {t}")
-}
-
-/// Parse `command-blocks`: an array of blocks, each an array of command
-/// names (opening, middle and closing), with or without a backslash
-fn parse_command_blocks(v: &Value) -> Result<Vec<Vec<String>>, String> {
-    let name = "command-blocks";
-    let shape = || {
-        format!(
-            "{name}: expected an array of arrays of command names, \
-             such as [[\"If\", \"Else\", \"EndIf\"]]"
-        )
-    };
-    let blocks = v
-        .as_array()
-        .ok_or_else(shape)?
-        .iter()
-        .map(|block| {
-            let names = block
-                .as_array()
-                .ok_or_else(shape)?
-                .iter()
-                .map(|e| {
-                    let s = e.as_str().ok_or_else(shape)?;
-                    let s = s.strip_prefix('\\').unwrap_or(s);
-                    if s.is_empty()
-                        || !s.chars().all(|c| c.is_ascii_alphabetic())
-                    {
-                        return Err(format!(
-                            "{name}: {s:?} is not a command name"
-                        ));
-                    }
-                    Ok(s.to_owned())
-                })
-                .collect::<Result<Vec<String>, String>>()?;
-            if names.len() < 2 {
-                return Err(format!(
-                    "{name}: each block needs an opening and a closing command"
-                ));
-            }
-            Ok(names)
-        })
-        .collect::<Result<Vec<Vec<String>>, String>>()?;
-    check_block_roles(&blocks)?;
-    Ok(blocks)
-}
-
-/// Each command must have one role (opening, middle or closing) in all
-/// blocks; a closing command may end several blocks, as `\EndFor` ends
-/// both `\For` and `\ForAll`
-fn check_block_roles(blocks: &[Vec<String>]) -> Result<(), String> {
-    let mut roles: Vec<(&str, &str)> = vec![];
-    for block in blocks {
-        let last = block.len() - 1;
-        for (i, name) in block.iter().enumerate() {
-            let role = match i {
-                0 => "an opening",
-                i if i == last => "a closing",
-                _ => "a middle",
-            };
-            if block[..i].contains(name) {
-                return Err(format!(
-                    "command-blocks: \\{name} appears twice in one block"
-                ));
-            }
-            match roles.iter().find(|(n, _)| n == name) {
-                Some((_, r)) if *r != role => {
-                    return Err(format!(
-                        "command-blocks: \\{name} is both {r} and {role} command"
-                    ));
-                }
-                Some(_) => {}
-                None => roles.push((name, role)),
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Parse arguments from a config file path
 ///
 /// # Errors
 ///
-/// Returns an error message if the config file cannot be parsed as TOML,
-/// or if any of its fields have the wrong type or an invalid value.
+/// This function returns an error if the config file is not valid TOML, or
+/// if any option has a value of the wrong type.
 pub fn get_config_args(
-    config: Option<(PathBuf, String, String)>,
-) -> Result<Option<OptionArgs>, String> {
-    let Some((config_path, config_path_string, config)) = config else {
+    config: Option<(PathBuf, String)>,
+) -> Result<Option<OptionArgs>, ConfigError> {
+    let Some((path, config)) = config else {
         return Ok(None);
     };
-    let config = config.parse::<Table>().map_err(|e| {
-        format!("config: failed to parse file at {config_path_string}: {e}")
-    })?;
-    parse_config_table(&config, config_path)
-        .map(Some)
-        .map_err(|e| format!("config {config_path_string}: {e}"))
-}
-
-/// Read the arguments from a parsed config file
-fn parse_config_table(
-    config: &Table,
-    config_path: PathBuf,
-) -> Result<OptionArgs, String> {
-    let verbosity = match expect_str(config, "verbosity")? {
-        Some("error" | "quiet") => Some(LevelFilter::Error),
-        Some("warn") => Some(LevelFilter::Warn),
-        Some("info" | "verbose") => Some(LevelFilter::Info),
-        Some("trace") => Some(LevelFilter::Trace),
-        Some(other) => {
-            return Err(format!(
-                "verbosity: unrecognized value {other:?}, expected one of \
-                 \"error\"/\"quiet\", \"warn\", \"info\"/\"verbose\", \"trace\""
+    match toml::from_str::<OptionArgs>(&config) {
+        Ok(mut args) => {
+            args.config = Some(path);
+            Ok(Some(args))
+        }
+        Err(e) => {
+            let e = e.to_string();
+            Err((
+                path,
+                format!("Could not parse config file: {}", e.trim_end()),
             ))
         }
-        None => None,
-    };
-
-    let tabchar = match expect_str(config, "tabchar")? {
-        Some("tab") => Some(TabChar::Tab),
-        Some("space") => Some(TabChar::Space),
-        Some(other) => {
-            return Err(format!(
-                "tabchar: unrecognized value {other:?}, expected \"tab\" or \"space\""
-            ))
-        }
-        None => None,
-    };
-
-    // Read wrap_chars to Vec<char> not Vec<String>
-    let wrap_chars: Vec<char> = parse_array_string(config, "wrap-chars")?
-        .iter()
-        .map(|c| string_to_char("wrap-chars", c))
-        .collect::<Result<Vec<char>, String>>()?;
-
-    // Read delimiter lists to Vec<char>; absent means the default
-    let char_array = |name: &str| -> Result<Option<Vec<char>>, String> {
-        if config.get(name).is_none() {
-            return Ok(None);
-        }
-        parse_array_string(config, name)?
-            .iter()
-            .map(|c| string_to_char(name, c))
-            .collect::<Result<Vec<char>, String>>()
-            .map(Some)
-    };
-
-    let command_blocks = config
-        .get("command-blocks")
-        .map(parse_command_blocks)
-        .transpose()?;
-
-    let args = OptionArgs {
-        check: expect_bool(config, "check")?,
-        print: expect_bool(config, "print")?,
-        fail_on_change: expect_bool(config, "fail-on-change")?,
-        wrap: expect_bool(config, "wrap")?,
-        wraplen: expect_integer(config, "wraplen")?,
-        wrapmin: expect_integer(config, "wrapmin")?,
-        tabsize: expect_integer(config, "tabsize")?,
-        tabchar,
-        stdin: expect_bool(config, "stdin")?,
-        config: Some(config_path),
-        noconfig: None,
-        lists: parse_array_string(config, "lists")?,
-        verbatims: parse_array_string(config, "verbatims")?,
-        no_indent_envs: parse_array_string(config, "no-indent-envs")?,
-        wrap_chars,
-        indent_delims: char_array("indent-delims")?,
-        soft_delims: char_array("soft-delims")?,
-        command_blocks,
-        verbosity,
-        arguments: None,
-        files: vec![],
-        recursive: None,
-        format_tables: expect_bool(config, "format-tables")?,
-        split_after_begin: expect_bool(config, "split-after-begin")?,
-    };
-    Ok(args)
+    }
 }

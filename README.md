@@ -26,40 +26,27 @@ https://mit-license.org/)
 
 ## Changes in this fork
 
-Upstream tex-fmt indents by counting `{`, `(` and `[` on each line, so a
-single unmatched delimiter shifts every later line of the file. Most of
-the changes below make indentation robust against that in real papers;
-the rest are bug fixes, several taken from open upstream pull requests
-and all followed by an independent code review.
+Most of the bug fixes originally carried by this fork were independently
+adopted by upstream `tex-fmt` v0.6.0 (`\left`/`\right` pairing, `%` in
+URLs, `\verb` protection, deep-nesting overflow, table masking and
+character-width alignment, and non-panicking config/UTF-8/write errors).
+What still differs from upstream v0.6.0 is listed below.
 
 ### Indentation
 
-- **`\left` pairs with `\right`** whatever delimiters follow them, so
-  `\left\{ ... \right.` and `\left[ ... \right)` are balanced and no longer
-  shift the rest of the file
-  ([#72](https://github.com/WGUNDERWOOD/tex-fmt/issues/72),
-  [#79](https://github.com/WGUNDERWOOD/tex-fmt/issues/79),
-  [#133](https://github.com/WGUNDERWOOD/tex-fmt/issues/133)).
 - **Escaped braces `\{` and `\}` follow `(`**: they are math delimiters
   like `(` and `[`, so they indent exactly when `(` does, and are soft
-  exactly when `(` is
-  ([#124](https://github.com/WGUNDERWOOD/tex-fmt/issues/124)). With
-  `indent-delims = ["{"]` they do not indent at all; with `soft-delims =
-  ["(", "["]` an unmatched one is forgotten at the next blank line and a
-  stray `\}` is ignored.
+  exactly when `(` is. With `indent-delims = ["{"]` they do not indent at
+  all; with `soft-delims = ["(", "["]` an unmatched one is forgotten at
+  the next blank line and a stray `\}` is ignored.
 - **`\end{name}` resets the indentation** to that of the matching
   `\begin{name}`, so a delimiter left open inside an environment cannot
   shift lines after it.
-- **`\verb` contents are skipped** when counting delimiters and
-  environments, with any delimiter (`\verb|...|`, `\verb!...!`,
-  `\verb*...`).
-- **No overflow on deep nesting**: indent levels are 32-bit, so more than
-  127 levels (generated TikZ, say) no longer wrap around or panic.
 - New option **`indent-delims`** chooses which delimiters indent at all;
   `indent-delims = ["{"]` makes parentheses, brackets and escaped braces
-  not indent, which suits math, where half-open intervals such as `$(0,1]$` mix them.
-  `(` and `[` must be chosen together for that reason.
-- New option **`soft-delims`** makes chosen delimiters soft, like `\{`:
+  not indent, which suits math, where half-open intervals such as `$(0,1]$`
+  mix them. `(` and `[` must be chosen together for that reason.
+- New option **`soft-delims`** makes chosen delimiters soft:
   `soft-delims = ["(", "["]` indents a parenthesis continued onto the next
   line, but forgets it at a blank line.
 - New option **`command-blocks`** indents command-delimited blocks such as
@@ -90,7 +77,7 @@ All three options default to upstream behaviour (`indent-delims = ["{",
 "(", "["]`, no soft delimiters, no command blocks), so an existing
 configuration formats as before apart from the fixes above.
 
-### Comments, splitting and wrapping
+### Splitting and wrapping
 
 - New option **`split-after-begin`** (default `false`) puts the text after
   `\begin{env}` and its arguments on a new line, so
@@ -99,47 +86,19 @@ configuration formats as before apart from the fixes above.
   `\begin{env}`, in any order, as in `\begin{theorem}[Name]{Text}` or
   `\begin{tabular}{p{3cm}l}`. A trailing comment, an argument continued
   on the next line, and verbatim environments are left alone.
-- `\begin` and `\end` on a line with `\verb` now indent as usual; upstream
-  ignored them, so `\begin{center} \verb|x|` left a negative indent at
-  `\end{center}`. Environments inside `\verb|...|` still do not count.
-- **`%` in URLs is not a comment**: inside the URL argument of `\url`,
-  `\href` (also with an optional argument), `\nolinkurl` and `\path`,
-  including the `\url|...|` form
-  ([#55](https://github.com/WGUNDERWOOD/tex-fmt/issues/55)). `\\%` (a line
-  break followed by a comment) is now recognized as a comment.
-- **`\verb` with any delimiter** is never split or wrapped across lines,
-  which LaTeX rejects; upstream knew only `\verb|` and `\verb+`, and only
-  the first `\verb` on a line.
-- **Wrapping under deep indentation**: a line indented past `wrapmin` is
-  wrapped within `wraplen` instead of underflowing (a panic) or being left
-  long ([#151](https://github.com/WGUNDERWOOD/tex-fmt/pull/151),
-  [#156](https://github.com/WGUNDERWOOD/tex-fmt/pull/156)).
-- No false "Line cannot be wrapped" warning on text with accented or Greek
-  letters.
-
-### Tables (`--format-tables`)
-
-- Tables inside verbatim environments and `% tex-fmt: off` regions are
-  left alone.
-- Columns are aligned by character, not byte, so accented text lines up;
-  an escaped `\&` no longer shifts the cells after it.
-- No blank line is added before a table on the first line or between
-  adjacent tables.
+- **Wrapping between `wrapmin` and `wraplen`**: when indentation reaches
+  or passes `wrapmin` but stays below `wraplen`, lines still wrap within
+  `wraplen` instead of being left unwrapped.
 
 ### Robustness
 
 - **Files are written atomically**: the result goes to a temporary file
-  which then replaces the original, so a full disk or quota can no longer
-  leave a file cut short. A failed write is reported, with exit code 1,
-  instead of a panic ([#153](https://github.com/WGUNDERWOOD/tex-fmt/pull/153)).
-- **Malformed configuration files** are reported, naming the file and the
-  field, instead of a panic
-  ([#155](https://github.com/WGUNDERWOOD/tex-fmt/pull/155)); invalid
-  `command-blocks` are rejected.
-- No panics when standard output fails (`--print` into a full disk), on
-  file names that are not valid UTF-8, or on files without an extension;
-  a file that is not UTF-8 is reported with the reason.
-- `--args` shows the right value for `fail-on-change`.
+  next to the original, which then replaces it (following symlinks and
+  preserving permissions; read-only files are refused), so a failed write
+  cannot leave a file cut short.
+- **Non-panicking stdout**: write errors from `--print` or `--diff` are
+  logged with exit code 1 instead of panicking.
+- Fixes the `(:?` non-capturing group typo in `RE_SPLITTING_SHARED_LINE`.
 
 ### Installing the fork
 
@@ -150,7 +109,7 @@ cargo install --git https://github.com/sarielhp/tex-fmt --branch patched
 or, from a clone, `tools/install`, which runs the tests, builds the
 release binary and installs it as `~/bin/tex-fmt`. The fork reports its
 version as the upstream version plus `+patched`, e.g. `tex-fmt
-0.5.7+patched`.
+0.6.0+patched`.
 
 An extremely fast LaTeX formatter written in Rust.
 Indentation, line wrapping and other formatting for LaTeX source code.
@@ -330,6 +289,8 @@ tex-fmt --recursive dir/           # recursively format files in dir
 tex-fmt --fail-on-change file.tex  # format file.tex and return exit-code 1 if overwritten
 tex-fmt --nowrap file.tex          # do not wrap long lines
 tex-fmt --format-tables file.tex   # format tables (align ampersands)
+tex-fmt --format-math file.tex     # format mathematics (align ampersands)
+tex-fmt --indent-sections file.tex # indent the contents of sections
 tex-fmt --stdin                    # read from stdin and print to stdout
 tex-fmt --help                     # view help information
 ```
@@ -378,8 +339,8 @@ To disable the formatter for a block, use `% tex-fmt: off` and `% tex-fmt: on`.
 \end{document}
 ```
 
-Verbatim environments including `verbatim`, `Verbatim`, `lstlisting`
-and `minted` are automatically skipped.
+Verbatim environments including `verbatim`, `Verbatim`, `lstlisting`,
+`minted` and `filecontents` are automatically skipped.
 
 ### Ignoring files in recursive mode
 
@@ -411,7 +372,7 @@ tex-fmt can be run before every git commit using
 ```yaml
 repos:
   - repo: https://github.com/WGUNDERWOOD/tex-fmt
-    rev: v0.5.7
+    rev: v0.6.0
     hooks:
       - id: tex-fmt
 ```
@@ -430,7 +391,7 @@ tex-fmt is over a thousand times faster than latexindent.
 
 | **Files** | **Lines** | **Size** | **tex-fmt** | **latexindent** | **latexindent -m** |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 94k | 3.5M | **0.055s** | 106s [x1927] | 127s [x2309] |
+| 96 | 97k | 3.8M | **0.031s** | 70s [x2268] | 76s [x2443] |
 
 ## Contribution
 
@@ -495,6 +456,7 @@ The following arguments can be passed on the command line.
 | Option                 | Alias | Default | Description |
 | ---------------------- | ----- | ------- | --- |
 | `--check`              | `-c`  |         | Check formatting, do not modify files |
+| `--diff`               |       |         | Show diff of changes, do not modify files |
 | `--print`              | `-p`  |         | Print to stdout, do not modify files |
 | `--fail-on-change`     | `-f`  |         | Fail if files are modified |
 | `--recursive`          | `-r`  |         | Recursively search for files to format |
@@ -503,6 +465,8 @@ The following arguments can be passed on the command line.
 | `--tabsize <N>`        | `-t`  | `2`     | Number of characters to use as tab size |
 | `--usetabs`            |       |         | Use tabs instead of spaces for indentation |
 | `--format-tables`      |       |         | Format tables |
+| `--format-math`        |       |         | Format mathematics |
+| `--indent-sections`    |       |         | Indent the contents of sections |
 | `--stdin`              | `-s`  |         | Process stdin as a single file, output to stdout |
 | `--config <PATH>`      |       |         | Path to config file |
 | `--noconfig`           |       |         | Do not read any config file |
@@ -523,6 +487,7 @@ The first example in each row is the default value.
 | Option           | Type     | Examples               | Description |
 | ---------------- | -------- | ---------------------- | --- |
 | `check`          | bool     | `false`                | Check formatting, do not modify files |
+| `diff`           | bool     | `false`                | Show diff of changes, do not modify files |
 | `print`          | bool     | `false`                | Print to stdout, do not modify files |
 | `fail-on-change` | bool     | `false`                | Fail if files are modified |
 | `wrap`           | bool     | `true`                 | Wrap long lines |
@@ -531,10 +496,14 @@ The first example in each row is the default value.
 | `tabsize`        | int      | `2`, `4`               | Number of characters to use as tab size |
 | `tabchar`        | str      | `"space"`, `"tab"`     | Character to use for indentation |
 | `format-tables`  | bool     | `false`                | Format tables |
+| `format-math`    | bool     | `false`                | Format mathematics |
+| `indent-sections` | bool    | `false`                | Indent the contents of sections |
 | `stdin`          | bool     | `false`                | Process stdin as a single file, output to stdout |
 | `lists`          | arr[str] | `[]`, `["myitemize"]`  | Extra list environments to be formatted as `itemize` |
 | `verbatims`      | arr[str] | `[]`, `["myverbatim"]` | Extra verbatim environments |
 | `no-indent-envs` | arr[str] | `[]`, `["mydocument"]` | Environments which are not indented |
+| `tables`         | arr[str] | `[]`, `["mytabular"]`  | Extra table environments |
+| `math`           | arr[str] | `[]`, `["myalign"]`    | Extra math environments |
 | `wrap-chars`     | arr[str] | `[]`, `["。"]`         | Characters after which lines may be wrapped |
 | `indent-delims`  | arr[str] | `["{", "(", "["]`, `["{"]` | Delimiters which affect indentation; `(` and `[` go together, and `\{` follows `(` |
 | `soft-delims`    | arr[str] | `[]`, `["(", "["]`   | Delimiters which are forgotten at a blank line; `\{` follows `(` |

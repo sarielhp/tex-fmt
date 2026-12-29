@@ -9,6 +9,7 @@ pub mod args;
 pub mod cli;
 pub mod comments;
 pub mod config;
+mod environment;
 pub mod format;
 pub mod ignore;
 pub mod indent;
@@ -27,11 +28,11 @@ pub mod wasm;
 
 #[cfg(test)]
 pub mod tests;
+#[cfg(test)]
+mod tests_args;
 
-#[cfg(any(target_family = "unix", target_family = "wasm"))]
-/// Line ending for unix
+/// Line ending used internally during formatting.
+///
+/// Input with CRLF line endings is converted to LF before formatting and
+/// converted back afterwards, see [`format::format_file`].
 const LINE_END: &str = "\n";
-
-#[cfg(target_family = "windows")]
-/// Line ending for Windows
-const LINE_END: &str = "\r\n";

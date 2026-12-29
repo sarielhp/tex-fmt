@@ -2,7 +2,6 @@
 
 use clap::crate_version;
 use js_sys::{Object, Reflect};
-use merge::Merge;
 use std::path::PathBuf;
 use wasm_bindgen::prelude::*;
 
@@ -11,39 +10,24 @@ use crate::config::get_config_args;
 use crate::format::format_file;
 use crate::logging::{format_logs, Log};
 
-/// Build the JS return object holding just an error message
-fn error_object(message: &str) -> JsValue {
-    let js_object = Object::new();
-    Reflect::set(&js_object, &"output".into(), &JsValue::from_str("")).unwrap();
-    Reflect::set(&js_object, &"logs".into(), &JsValue::from_str(message))
-        .unwrap();
-    js_object.into()
-}
-
 /// Main function for WASM interface with JS
 ///
 /// # Panics
 ///
-/// This function panics if the JS return object cannot be constructed
+/// This function panics if the config cannot be parsed
 #[wasm_bindgen]
 #[must_use]
 pub fn main(text: &str, config: &str) -> JsValue {
     // Get args
-    let config =
-        Some((PathBuf::new(), "<config>".to_string(), config.to_string()));
-    let mut args: OptionArgs = match get_config_args(config) {
-        Ok(args) => args.unwrap_or_else(OptionArgs::new),
-        Err(message) => return error_object(&message),
-    };
-    args.merge(OptionArgs::default());
+    let config = Some((PathBuf::new(), config.to_string()));
+    let mut args: OptionArgs = get_config_args(config).unwrap().unwrap();
+    args.merge(OptionArgs::defaults());
     let mut args = Args::from(args);
     args.stdin = true;
 
     // Run tex-fmt
     let mut logs = Vec::<Log>::new();
-    if args.resolve(&mut logs) != 0 {
-        return error_object(&format_logs(&mut logs, &args));
-    }
+    args.resolve(&mut logs);
     let file = PathBuf::from("input");
     let new_text = format_file(text, &file, &args, &mut logs);
     let logs = format_logs(&mut logs, &args);
