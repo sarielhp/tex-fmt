@@ -1,6 +1,6 @@
 //! Tests for reading arguments from the CLI and config files.
 
-use crate::args::{Args, OptionArgs, TabChar};
+use crate::args::{Args, OptionArgs, TabChar, TableStyle};
 use crate::cli::{get_cli_args, get_cli_command};
 use crate::config::get_config_args;
 use clap_complete::{generate, Shell};
@@ -208,6 +208,7 @@ fn delim_options_validation() {
 #[test]
 fn auctex_style_options() {
     let toml = "\
+        table-style = \"vertical\"\n\
         indent-items = false\n\
         brace-indent = 3\n\
         dedent-leading-delims-only = true\n\
@@ -215,6 +216,7 @@ fn auctex_style_options() {
         wrap-inline-math = false\n\
         no-wrap-envs = [\"resulttable\"]\n";
     let args = merged(&["a.tex"], toml);
+    assert_eq!(args.table_style, TableStyle::Vertical);
     assert!(!args.indent_items);
     assert_eq!(args.brace_indent, Some(3));
     assert!(args.dedent_leading_delims_only);
@@ -225,6 +227,7 @@ fn auctex_style_options() {
 
     // Defaults preserve upstream behaviour
     let defaults = merged(&["a.tex"], "");
+    assert_eq!(defaults.table_style, TableStyle::Align);
     assert!(defaults.indent_items);
     assert_eq!(defaults.brace_indent, None);
     assert!(!defaults.dedent_leading_delims_only);
@@ -235,6 +238,10 @@ fn auctex_style_options() {
     // --args displays the configured values
     colored::control::set_override(false);
     let output = args.to_string();
+    assert!(
+        output.contains("table-style:             vertical"),
+        "{output}"
+    );
     assert!(
         output.contains("indent-items:            false"),
         "{output}"

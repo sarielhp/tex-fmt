@@ -78,6 +78,8 @@ pub struct Args {
     pub command_blocks: Vec<Vec<String>>,
     /// Enable table formatting
     pub format_tables: bool,
+    /// Style for formatted table environments
+    pub table_style: TableStyle,
     /// Enable mathematics formatting
     pub format_math: bool,
     /// Indent the contents of sectioning commands
@@ -356,6 +358,8 @@ pub struct OptionArgs {
         help = "Format tables"
     )]
     pub format_tables: Option<bool>,
+    #[arg(skip)]
+    pub table_style: Option<TableStyle>,
     #[arg(
         long,
         num_args = 0,
@@ -478,6 +482,16 @@ pub enum TabChar {
     Space,
 }
 
+/// Formatting style for table environments
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableStyle {
+    /// Align ampersands into columns
+    Align,
+    /// Place each cell (`&`), row break (`\\`) and rule on its own line
+    Vertical,
+}
+
 impl OptionArgs {
     /// Fill in arguments not yet set from `other`, which has lower priority.
     /// Every field must be listed, so that new fields cannot be forgotten.
@@ -506,9 +520,10 @@ impl OptionArgs {
             fill: [check, diff, print, fail_on_change, wrap, wraplen, wrapmin,
                    tabsize, tabchar, stdin, config, noconfig, indent_delims,
                    soft_delims, command_blocks, verbosity, arguments,
-                   recursive, format_tables, format_math, indent_sections,
-                   split_after_begin, indent_items, brace_indent,
-                   dedent_leading_delims_only, env_indents, wrap_inline_math],
+                   recursive, format_tables, table_style, format_math,
+                   indent_sections, split_after_begin, indent_items,
+                   brace_indent, dedent_leading_delims_only, env_indents,
+                   wrap_inline_math],
             append: [lists, verbatims, no_indent_envs, tables, math,
                      no_wrap_envs, files],
             replace_if_empty: [wrap_chars],
@@ -587,6 +602,7 @@ impl OptionArgs {
             arguments: Some(false),
             recursive: Some(false),
             format_tables: Some(false),
+            table_style: Some(TableStyle::Align),
             format_math: Some(false),
             indent_sections: Some(false),
             split_after_begin: Some(false),
@@ -667,6 +683,7 @@ impl Args {
             files: args.files,
             recursive: args.recursive.unwrap(),
             format_tables: args.format_tables.unwrap(),
+            table_style: args.table_style.unwrap(),
             format_math: args.format_math.unwrap(),
             indent_sections: args.indent_sections.unwrap(),
             split_after_begin: args.split_after_begin.unwrap(),

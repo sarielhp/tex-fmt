@@ -29,7 +29,7 @@ fn add_line_breaks(text: &str, masked: &str) -> (String, String) {
         let indent = mask.len() - mask.trim_start().len();
         let mut start = 0;
         let mut end = mask.len();
-        for _ in 0..11 {
+        for _ in 0.. {
             let Some(row_end) = RE_TABLE_BREAK.find(&mask[start..end]) else {
                 break;
             };
@@ -180,13 +180,15 @@ fn last_opener_end(mask: &str, tables: &[String]) -> Option<usize> {
     last
 }
 
-// Move cells following a table opener onto their own line, so that they are
-// aligned with the rest of that table
+// Move content following a table opener onto its own line, so that it is
+// aligned with the rest of that table. When `split_any` is true, split even
+// if no `&` appears after the opener (e.g. `\begin{tabular}{ll} \toprule`).
 fn split_after_openers(
     text: &str,
     masked: &str,
     tables: &[String],
     indent: &str,
+    split_any: bool,
 ) -> (String, String) {
     let mut new_text = String::with_capacity(text.len());
     let mut new_mask = String::with_capacity(masked.len());
@@ -194,7 +196,11 @@ fn split_after_openers(
         let split = last_opener_end(mask, tables).filter(|&end| {
             let rest = mask[end..].trim_start();
             !rest.starts_with('%')
-                && !Row::new(&line[end..], &mask[end..]).separators.is_empty()
+                && if split_any {
+                    !rest.is_empty()
+                } else {
+                    !Row::new(&line[end..], &mask[end..]).separators.is_empty()
+                }
         });
         // Take the offsets from the mask so that both stay aligned
         let offsets = split.map(|end| {
@@ -219,7 +225,7 @@ fn split_after_openers(
     (new_text, new_mask)
 }
 
-// Format a single table
+// Format a single table horizontally (align ampersands into columns)
 fn format_table(
     text: &str,
     masked: &str,
@@ -227,9 +233,306 @@ fn format_table(
     indent: &str,
 ) -> String {
     let (text, masked) = remove_double_spaces(text, masked);
-    let (text, masked) = split_after_openers(&text, &masked, tables, indent);
+    let (text, masked) =
+        split_after_openers(&text, &masked, tables, indent, false);
     let (text, masked) = add_line_breaks(&text, &masked);
     align_rows(&text, &masked, tables)
+}
+
+/// Byte offset of the first unescaped `%` comment in `mask`, or `mask.len()`.
+fn comment_start(mask: &str) -> usize {
+    let bytes = mask.as_bytes();
+    for index in memchr::memchr_iter(b'%', bytes) {
+        let escapes = bytes[..index]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if escapes % 2 == 0 {
+            return index;
+        }
+    }
+    mask.len()
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(|b| *b == b' ' || *b == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Return the index after a balanced `open..close` group starting at `start`.
+fn skip_delimited(
+    bytes: &[u8],
+    start: usize,
+    open: u8,
+    close: u8,
+) -> Option<usize> {
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Match a table row break `\\`, optional `*`, and optional `[spacing]`.
+fn match_row_break(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2) != Some(b"\\\\") {
+        return None;
+    }
+    let mut end = start + 2;
+    if bytes.get(end) == Some(&b'*') {
+        end += 1;
+    }
+    let after_ws = skip_ws(bytes, end);
+    if let Some(opt_end) = skip_delimited(bytes, after_ws, b'[', b']') {
+        end = opt_end;
+    }
+    Some(end)
+}
+
+/// Match a horizontal rule command (`\toprule`, `\midrule`, `\bottomrule`,
+/// `\hline`, `\cline{...}`, `\cmidrule(...)[...]{...}`).
+fn match_rule_command(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let rest = &bytes[start + 1..];
+    let simple = [
+        b"toprule".as_slice(),
+        b"midrule".as_slice(),
+        b"bottomrule".as_slice(),
+        b"hline".as_slice(),
+    ];
+    for name in simple {
+        if rest.starts_with(name)
+            && !rest.get(name.len()).is_some_and(u8::is_ascii_alphabetic)
+        {
+            let mut end = start + 1 + name.len();
+            let after_ws = skip_ws(bytes, end);
+            if let Some(opt_end) = skip_delimited(bytes, after_ws, b'[', b']') {
+                end = opt_end;
+            }
+            return Some(end);
+        }
+    }
+    if rest.starts_with(b"cline")
+        && !rest.get(5).is_some_and(u8::is_ascii_alphabetic)
+    {
+        let after_ws = skip_ws(bytes, start + 6);
+        return skip_delimited(bytes, after_ws, b'{', b'}');
+    }
+    if rest.starts_with(b"cmidrule")
+        && !rest.get(8).is_some_and(u8::is_ascii_alphabetic)
+    {
+        let mut end = start + 9;
+        let after_ws = skip_ws(bytes, end);
+        if let Some(trim_end) = skip_delimited(bytes, after_ws, b'(', b')') {
+            end = trim_end;
+        }
+        let after_ws = skip_ws(bytes, end);
+        if let Some(opt_end) = skip_delimited(bytes, after_ws, b'[', b']') {
+            end = opt_end;
+        }
+        let after_ws = skip_ws(bytes, end);
+        return skip_delimited(bytes, after_ws, b'{', b'}');
+    }
+    None
+}
+
+/// Find the start of the last `\end{<table>}` matching `tables` on a line.
+fn last_closer_start(mask: &str, tables: &[String]) -> Option<usize> {
+    let mut last = None;
+    for index in memchr::memchr_iter(b'\\', mask.as_bytes()) {
+        let Some(name) = mask[index + 1..].strip_prefix("end{") else {
+            continue;
+        };
+        if tables.iter().any(|table| {
+            name.strip_prefix(table.as_str())
+                .is_some_and(|r| r.starts_with('}'))
+        }) {
+            last = Some(index);
+        }
+    }
+    last
+}
+
+/// Emit one vertical line segment, returning whether anything was written.
+fn push_vertical_segment(
+    out: &mut String,
+    leading: &str,
+    prefix: &str,
+    body: &str,
+) -> bool {
+    let body = body.trim();
+    if prefix.is_empty() && body.is_empty() {
+        return false;
+    }
+    out.push_str(leading);
+    out.push_str(prefix);
+    if !prefix.is_empty() && !body.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(body);
+    out.push_str(LINE_END);
+    true
+}
+
+/// Split one body line into vertical segments (`&` starts a line; `\\` and
+/// rule commands sit on their own lines) while preserving any trailing comment.
+fn format_vertical_line(
+    out: &mut String,
+    line: &str,
+    mask: &str,
+    leading: &str,
+) {
+    let code_len = comment_start(mask);
+    let code_bytes = &mask.as_bytes()[..code_len];
+    let code_text = &line[..code_len];
+    let comment = &line[code_len..];
+    let comment_sep = if code_text.ends_with([' ', '\t']) {
+        &code_text[code_text.trim_end().len()..]
+    } else {
+        ""
+    };
+
+    let mut brace_depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut prefix = "";
+    let mut emitted = false;
+    let mut i = 0usize;
+
+    while i < code_bytes.len() {
+        if brace_depth == 0 {
+            if let Some(end) = match_row_break(code_bytes, i)
+                .or_else(|| match_rule_command(code_bytes, i))
+            {
+                emitted |= push_vertical_segment(
+                    out,
+                    leading,
+                    prefix,
+                    &code_text[seg_start..i],
+                );
+                emitted |=
+                    push_vertical_segment(out, leading, "", &code_text[i..end]);
+                prefix = "";
+                seg_start = end;
+                i = end;
+                continue;
+            }
+        }
+        match code_bytes[i] {
+            b'\\' => i += 2,
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'&' if brace_depth == 0 => {
+                emitted |= push_vertical_segment(
+                    out,
+                    leading,
+                    prefix,
+                    &code_text[seg_start..i],
+                );
+                prefix = "&";
+                seg_start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    emitted |=
+        push_vertical_segment(out, leading, prefix, &code_text[seg_start..]);
+
+    if !comment.is_empty() {
+        if emitted {
+            out.truncate(out.len() - LINE_END.len());
+            out.push_str(comment_sep);
+            out.push_str(comment);
+            out.push_str(LINE_END);
+        } else {
+            out.push_str(line);
+            out.push_str(LINE_END);
+        }
+    } else if !emitted {
+        out.push_str(line);
+        out.push_str(LINE_END);
+    }
+}
+
+/// Format a single table vertically: each cell (`&`), row break (`\\`), and
+/// rule command sits on its own line at the table body indent.
+fn format_table_vertical(
+    text: &str,
+    masked: &str,
+    tables: &[String],
+    indent: &str,
+) -> String {
+    let (text, masked) =
+        split_after_openers(text, masked, tables, indent, true);
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    let mut opener_leading = "";
+    for (line, mask) in text.lines().zip(masked.lines()) {
+        if line.trim().is_empty()
+            || (!mask.is_empty() && mask.bytes().all(|b| b == b'.'))
+        {
+            out.push_str(line);
+            out.push_str(LINE_END);
+            continue;
+        }
+        let (opens, closes) = count_table_delims(mask, tables);
+        let leading = &line[..line.len() - line.trim_start().len()];
+        match opens.cmp(&closes) {
+            std::cmp::Ordering::Greater => {
+                opener_leading = leading;
+                out.push_str(line);
+                out.push_str(LINE_END);
+            }
+            std::cmp::Ordering::Less => {
+                if let Some(pos) = last_closer_start(mask, tables) {
+                    if !mask[..pos].trim().is_empty() {
+                        format_vertical_line(
+                            &mut out,
+                            &line[..pos],
+                            &mask[..pos],
+                            leading,
+                        );
+                        out.push_str(opener_leading);
+                        out.push_str(line[pos..].trim_end());
+                        out.push_str(LINE_END);
+                        continue;
+                    }
+                }
+                out.push_str(line);
+                out.push_str(LINE_END);
+            }
+            std::cmp::Ordering::Equal => {
+                format_vertical_line(&mut out, line, mask, leading);
+            }
+        }
+    }
+    out
 }
 
 // Count the table environments opened and closed on a line
@@ -338,10 +641,15 @@ fn mask_lines(text: &str, masks: &[(usize, LineMask)]) -> String {
 }
 
 /// Format all the tables in the text, leaving masked text unchanged.
+///
+/// Tables whose opening environment is listed in `vertical_envs` are laid out
+/// vertically (one cell, row break or rule per line); all other environments
+/// in `tables` are aligned horizontally.
 #[must_use]
 pub fn format_tables(
     text: &str,
     tables: &[String],
+    vertical_envs: &[String],
     indent: &str,
     masks: &[(usize, LineMask)],
 ) -> String {
@@ -357,12 +665,20 @@ pub fn format_tables(
     let mut next = 0;
     for range in table_positions {
         new_text.push_str(&text[next..range.start]);
-        new_text.push_str(&format_table(
-            &text[range.clone()],
-            &mask[range.clone()],
-            tables,
-            indent,
-        ));
+        let table_text = &text[range.clone()];
+        let table_mask = &mask[range.clone()];
+        let first_mask = table_mask.lines().next().unwrap_or("");
+        let is_vertical = !vertical_envs.is_empty()
+            && count_table_delims(first_mask, vertical_envs).0 > 0;
+        if is_vertical {
+            new_text.push_str(&format_table_vertical(
+                table_text, table_mask, tables, indent,
+            ));
+        } else {
+            new_text.push_str(&format_table(
+                table_text, table_mask, tables, indent,
+            ));
+        }
         // Each formatted row already ends with a line break.
         next = text[range.end..]
             .find('\n')

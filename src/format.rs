@@ -1,6 +1,6 @@
 //! Core methodology for formatting a file
 
-use crate::args::{Args, TabChar};
+use crate::args::{Args, TabChar, TableStyle};
 use crate::comments::{is_literal_command, Line, Source};
 use crate::environment::EnvironmentMatcher;
 use crate::ignore::{get_ignore, ignore_marker, Ignore, IGNORE_MARKER};
@@ -311,10 +311,21 @@ fn format_text(
         record_file_log(logs, Warn, file, &msg);
     }
 
+    let vertical_envs: &[String] =
+        if args.format_tables && args.table_style == TableStyle::Vertical {
+            &args.tables
+        } else {
+            &[]
+        };
     if protected_output.is_empty() {
         if !aligned_envs.is_empty() {
-            new_text =
-                format_tables(&new_text, &aligned_envs, &indent_unit, &masks);
+            new_text = format_tables(
+                &new_text,
+                &aligned_envs,
+                vertical_envs,
+                &indent_unit,
+                &masks,
+            );
         }
         if let Cow::Owned(trimmed) = subs::strip_trailing_spaces(&new_text) {
             new_text = trimmed;
@@ -327,6 +338,7 @@ fn format_text(
             new_text = subs::remove_trailing_blank_lines(&format_tables(
                 &new_text,
                 &aligned_envs,
+                vertical_envs,
                 &indent_unit,
                 &masks,
             ));

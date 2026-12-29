@@ -1,0 +1,8 @@
+format-tables = true
+table-style = "vertical"
+tabsize = 4
+brace-indent = 3
+indent-delims = ["{"]
+indent-items = false
+dedent-leading-delims-only = true
+wrap-inline-math = false

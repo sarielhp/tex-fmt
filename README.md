@@ -107,6 +107,12 @@ configuration formats as before apart from the fixes above.
   wrapping may break lines inside inline `$...$` spans.
 - New option **`no-wrap-envs`** lists environments whose body lines are
   never wrapped (header lines such as `\begin{env}{...}` may still wrap).
+- New option **`table-style`** (`"align"`, default, or `"vertical"`): with
+  `--format-tables` and `table-style = "vertical"`, each cell (`&`), row
+  break (`\\`), and rule command (`\toprule`, `\midrule`, `\bottomrule`,
+  `\hline`, `\cline`, `\cmidrule`) sits on its own line at table body
+  indent. Also removes the 11-break-per-line cap in horizontal table
+  formatting.
 
 ### Robustness
 
@@ -514,6 +520,7 @@ The first example in each row is the default value.
 | `tabsize`        | int      | `2`, `4`               | Number of characters to use as tab size |
 | `tabchar`        | str      | `"space"`, `"tab"`     | Character to use for indentation |
 | `format-tables`  | bool     | `false`                | Format tables |
+| `table-style`    | str      | `"align"`, `"vertical"` | Table layout when `format-tables` is enabled |
 | `format-math`    | bool     | `false`                | Format mathematics |
 | `indent-sections` | bool    | `false`                | Indent the contents of sections |
 | `stdin`          | bool     | `false`                | Process stdin as a single file, output to stdout |
