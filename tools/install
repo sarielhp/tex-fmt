@@ -37,12 +37,22 @@ end
 
 def install_binary
   installer = File.join(TARGET_DIR, 'install_bin')
-  abort "tools/install: missing installer #{installer}" unless File.executable?(installer)
+  dest = File.join(TARGET_DIR, 'tex-fmt')
+  if File.executable?(installer) && File.exist?(File.join(TARGET_DIR, '_arch_exec'))
+    ok = system(installer, '--dir', TARGET_DIR, '--name', 'tex-fmt', BINARY)
+    abort 'tools/install: install_bin failed for tex-fmt' unless ok
 
-  ok = system(installer, '--dir', TARGET_DIR, '--name', 'tex-fmt', BINARY)
-  abort 'tools/install: install_bin failed for tex-fmt' unless ok
+    return dest
+  end
 
-  File.join(TARGET_DIR, 'tex-fmt')
+  FileUtils.mkdir_p(TARGET_DIR)
+  temp = "#{dest}.install-#{Process.pid}"
+  FileUtils.cp(BINARY, temp)
+  File.chmod(0o755, temp)
+  File.rename(temp, dest)
+  dest
+ensure
+  FileUtils.rm_f(temp) if temp
 end
 
 def report(dest)
